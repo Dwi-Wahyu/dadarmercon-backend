@@ -1,0 +1,1504 @@
+use crate::error::AppError;
+use crate::services::cron::reverse_order_commission_tx;
+use crate::services::push::PushService;
+use crate::services::r2::{R2Service, UploadContext};
+use crate::services::redis_ws::RealtimeHub;
+use actix_web::{get, post, web, HttpResponse};
+use chrono::{Datelike, Duration, NaiveTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::{BTreeSet, HashMap};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct OrderLineInput {
+    pub menu_item_id: Uuid,
+    #[serde(default)]
+    pub addon_ids: Vec<Uuid>,
+    pub qty: i32,
+}
+
+#[derive(Deserialize)]
+pub struct CreateOrderReq {
+    pub customer_name: String,
+    #[serde(default)]
+    pub table_id: String,
+    pub fulfillment: String, // "delivery" | "pickup" | "takeaway"
+    #[serde(default)]
+    pub note: String,
+    pub lines: Vec<OrderLineInput>,
+}
+
+#[derive(Serialize)]
+pub struct OrderAddonDto {
+    pub name: String,
+    pub price_cents: i32,
+}
+
+#[derive(Serialize)]
+pub struct OrderLineDto {
+    pub id: Uuid,
+    pub variant_key: String,
+    pub name: String,
+    pub price_cents: i32,
+    pub qty: i32,
+    pub addons: Vec<OrderAddonDto>,
+}
+
+#[derive(Serialize)]
+pub struct OrderDisputeDto {
+    pub id: Uuid,
+    pub order_id: Uuid,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub status: String,
+    pub amount_cents: i32,
+    pub reason: String,
+    pub reason_label: String,
+    pub description: String,
+    pub photo_urls: Vec<String>,
+    pub refund_amount_cents: i32,
+    pub resolution_note: Option<String>,
+    pub reviewed_at: Option<i64>,
+    pub resolved_at: Option<i64>,
+    pub sent_at: Option<i64>,
+    pub received_at: Option<i64>,
+    pub received_auto: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct MenuRatingInput {
+    pub menu_id: String,
+    pub name: String,
+    pub rating: i32,
+}
+
+#[derive(Serialize)]
+pub struct OrderReviewDto {
+    pub id: Uuid,
+    pub rating: i32,
+    pub comment: String,
+    pub menu_ratings: serde_json::Value,
+    pub status: String,
+    pub featured: bool,
+    pub reply: Option<String>,
+    pub replied_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct OrderDto {
+    pub id: Uuid,
+    pub queue_number: i32,
+    #[serde(rename = "ref")]
+    pub ref_code: String,
+    pub customer_name: String,
+    pub table_id: String,
+    pub fulfillment: String,
+    pub note: String,
+    pub total_cents: i32,
+    pub status: String,
+    pub payment_status: String,
+    pub pay_method: String,
+    pub source: String,
+    pub qris_payload: Option<String>,
+    pub pay_by: i64,
+    pub eta_at: Option<i64>,
+    pub proof_at: Option<i64>,
+    pub proof_url: Option<String>,
+    pub proof_reject_reason: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub cash_received_cents: Option<i32>,
+    pub cash_change_cents: Option<i32>,
+    pub refund_amount_cents: i32,
+    pub stock_restored: bool,
+    pub lines: Vec<OrderLineDto>,
+    pub disputes: Vec<OrderDisputeDto>,
+    pub review: Option<OrderReviewDto>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct StockUsageSnapshot {
+    pub menu: HashMap<Uuid, i32>,
+    pub addon: HashMap<Uuid, i32>,
+}
+
+async fn resolve_photo_urls(
+    r2: Option<&R2Service>,
+    single_key: Option<&str>,
+    photo_keys: &serde_json::Value,
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(arr) = photo_keys.as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() {
+                    keys.push(s.to_string());
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        if let Some(k) = single_key {
+            if !k.is_empty() {
+                keys.push(k.to_string());
+            }
+        }
+    }
+    let Some(r2_svc) = r2 else {
+        return Vec::new();
+    };
+    let mut urls = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Ok(u) = r2_svc.presign_get(&k).await {
+            urls.push(u);
+        }
+    }
+    urls
+}
+
+pub async fn build_order_dto(
+    pool: &PgPool,
+    r2: Option<&R2Service>,
+    order_id: Uuid,
+) -> Result<OrderDto, AppError> {
+    #[derive(sqlx::FromRow)]
+    struct OrderRow {
+        id: Uuid,
+        queue_number: i32,
+        ref_code: String,
+        customer_name: String,
+        table_id: String,
+        fulfillment: String,
+        note: String,
+        total_cents: i32,
+        status: String,
+        payment_status: String,
+        pay_method: String,
+        source: String,
+        qris_payload: Option<String>,
+        pay_by: chrono::DateTime<Utc>,
+        eta_at: Option<chrono::DateTime<Utc>>,
+        proof_at: Option<chrono::DateTime<Utc>>,
+        proof_object_key: Option<String>,
+        proof_reject_reason: Option<String>,
+        cancel_reason: Option<String>,
+        cash_received_cents: Option<i32>,
+        cash_change_cents: Option<i32>,
+        refund_amount_cents: i32,
+        stock_restored: bool,
+        created_at: chrono::DateTime<Utc>,
+        updated_at: chrono::DateTime<Utc>,
+    }
+
+    let row = sqlx::query_as::<_, OrderRow>(
+        r#"
+        SELECT id, queue_number, ref AS ref_code, customer_name, table_id, fulfillment::text AS fulfillment, note, total_cents,
+               status::text AS status, payment_status::text AS payment_status, pay_method::text AS pay_method, source::text AS source, qris_payload,
+               pay_by, eta_at, proof_at, proof_object_key, proof_reject_reason,
+               cancel_reason, cash_received_cents, cash_change_cents,
+               refund_amount_cents, stock_restored,
+               created_at, updated_at
+        FROM orders WHERE id = $1
+        "#,
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    let line_rows = sqlx::query_as::<_, (Uuid, String, String, i32, i32)>(
+        "SELECT id, variant_key, name, price_cents, qty FROM order_lines WHERE order_id = $1 ORDER BY created_at",
+    )
+    .bind(order_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut lines = Vec::with_capacity(line_rows.len());
+    for (lid, vkey, name, price, qty) in line_rows {
+        let addon_rows = sqlx::query_as::<_, (String, i32)>(
+            "SELECT addon_name, addon_price_cents FROM order_line_addons WHERE order_line_id = $1",
+        )
+        .bind(lid)
+        .fetch_all(pool)
+        .await?;
+
+        lines.push(OrderLineDto {
+            id: lid,
+            variant_key: vkey,
+            name,
+            price_cents: price,
+            qty,
+            addons: addon_rows
+                .into_iter()
+                .map(|(name, price_cents)| OrderAddonDto { name, price_cents })
+                .collect(),
+        });
+    }
+
+    let proof_url = match (r2, row.proof_object_key.as_deref()) {
+        (Some(r2_svc), Some(key)) => r2_svc.presign_get(key).await.ok(),
+        _ => None,
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct DisputeRow {
+        id: Uuid,
+        order_id: Uuid,
+        kind: String,
+        status: String,
+        amount_cents: i32,
+        reason: String,
+        reason_label: String,
+        description: String,
+        proof_object_key: Option<String>,
+        photo_keys: serde_json::Value,
+        refund_amount_cents: i32,
+        resolution_note: Option<String>,
+        reviewed_at: Option<chrono::DateTime<Utc>>,
+        resolved_at: Option<chrono::DateTime<Utc>>,
+        sent_at: Option<chrono::DateTime<Utc>>,
+        received_at: Option<chrono::DateTime<Utc>>,
+        received_auto: bool,
+        created_at: chrono::DateTime<Utc>,
+        updated_at: chrono::DateTime<Utc>,
+    }
+
+    let d_rows = sqlx::query_as::<_, DisputeRow>(
+        r#"
+        SELECT id, order_id, type::text AS kind, status::text AS status, amount_cents,
+               reason, reason_label, description, proof_object_key, photo_keys,
+               refund_amount_cents, resolution_note, reviewed_at, resolved_at,
+               sent_at, received_at, received_auto, created_at, updated_at
+        FROM disputes
+        WHERE order_id = $1
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(order_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut disputes = Vec::with_capacity(d_rows.len());
+    for d in d_rows {
+        let photo_urls = resolve_photo_urls(r2, d.proof_object_key.as_deref(), &d.photo_keys).await;
+        disputes.push(OrderDisputeDto {
+            id: d.id,
+            order_id: d.order_id,
+            kind: d.kind,
+            status: d.status,
+            amount_cents: d.amount_cents,
+            reason: d.reason,
+            reason_label: d.reason_label,
+            description: d.description,
+            photo_urls,
+            refund_amount_cents: d.refund_amount_cents,
+            resolution_note: d.resolution_note,
+            reviewed_at: d.reviewed_at.map(|t| t.timestamp_millis()),
+            resolved_at: d.resolved_at.map(|t| t.timestamp_millis()),
+            sent_at: d.sent_at.map(|t| t.timestamp_millis()),
+            received_at: d.received_at.map(|t| t.timestamp_millis()),
+            received_auto: d.received_auto,
+            created_at: d.created_at.timestamp_millis(),
+            updated_at: d.updated_at.timestamp_millis(),
+        });
+    }
+
+    type RevRow = (
+        Uuid,
+        i32,
+        String,
+        serde_json::Value,
+        String,
+        bool,
+        Option<String>,
+        Option<chrono::DateTime<Utc>>,
+        chrono::DateTime<Utc>,
+    );
+    let rev_row = sqlx::query_as::<_, RevRow>(
+        "SELECT id, rating, comment, menu_ratings, status, featured, reply, replied_at, created_at
+         FROM reviews WHERE order_id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let review = rev_row.map(|r| OrderReviewDto {
+        id: r.0,
+        rating: r.1,
+        comment: r.2,
+        menu_ratings: r.3,
+        status: r.4,
+        featured: r.5,
+        reply: r.6,
+        replied_at: r.7.map(|t| t.timestamp_millis()),
+        created_at: r.8.timestamp_millis(),
+    });
+
+    Ok(OrderDto {
+        id: row.id,
+        queue_number: row.queue_number,
+        ref_code: row.ref_code,
+        customer_name: row.customer_name,
+        table_id: row.table_id,
+        fulfillment: row.fulfillment,
+        note: row.note,
+        total_cents: row.total_cents,
+        status: row.status,
+        payment_status: row.payment_status,
+        pay_method: row.pay_method,
+        source: row.source,
+        qris_payload: row.qris_payload,
+        pay_by: row.pay_by.timestamp_millis(),
+        eta_at: row.eta_at.map(|d| d.timestamp_millis()),
+        proof_at: row.proof_at.map(|d| d.timestamp_millis()),
+        proof_url,
+        proof_reject_reason: row.proof_reject_reason,
+        cancel_reason: row.cancel_reason,
+        cash_received_cents: row.cash_received_cents,
+        cash_change_cents: row.cash_change_cents,
+        refund_amount_cents: row.refund_amount_cents,
+        stock_restored: row.stock_restored,
+        lines,
+        disputes,
+        review,
+        created_at: row.created_at.timestamp_millis(),
+        updated_at: row.updated_at.timestamp_millis(),
+    })
+}
+
+/// Restores previously deducted stock for a cancelled/expired/refunded order (idempotent via stock_restored flag).
+pub async fn restore_order_stock_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+) -> Result<bool, AppError> {
+    let row = sqlx::query_as::<_, (Option<serde_json::Value>, bool)>(
+        "SELECT stock_deducted, stock_restored FROM orders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some((Some(deducted_val), false)) = row else {
+        return Ok(false);
+    };
+
+    let Ok(snapshot) = serde_json::from_value::<StockUsageSnapshot>(deducted_val) else {
+        return Ok(false);
+    };
+
+    if snapshot.menu.is_empty() && snapshot.addon.is_empty() {
+        sqlx::query("UPDATE orders SET stock_restored = TRUE WHERE id = $1")
+            .bind(order_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(false);
+    }
+
+    let mut menu_ids: Vec<Uuid> = snapshot.menu.keys().copied().collect();
+    menu_ids.sort();
+    for mid in menu_ids {
+        let qty = snapshot.menu[&mid];
+        if qty <= 0 {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE menu_items
+             SET stock = CASE WHEN stock IS NOT NULL THEN stock + $2 ELSE stock END,
+                 available = CASE
+                     WHEN stock IS NOT NULL AND sold_out_auto AND (stock + $2) > 0 THEN TRUE
+                     ELSE available
+                 END,
+                 sold_out_auto = CASE
+                     WHEN stock IS NOT NULL AND sold_out_auto AND (stock + $2) > 0 THEN FALSE
+                     ELSE sold_out_auto
+                 END
+             WHERE id = $1",
+        )
+        .bind(mid)
+        .bind(qty)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    let mut addon_ids: Vec<Uuid> = snapshot.addon.keys().copied().collect();
+    addon_ids.sort();
+    for aid in addon_ids {
+        let qty = snapshot.addon[&aid];
+        if qty <= 0 {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE addons
+             SET stock = CASE WHEN stock IS NOT NULL THEN stock + $2 ELSE stock END,
+                 available = CASE
+                     WHEN stock IS NOT NULL AND sold_out_auto AND (stock + $2) > 0 THEN TRUE
+                     ELSE available
+                 END,
+                 sold_out_auto = CASE
+                     WHEN stock IS NOT NULL AND sold_out_auto AND (stock + $2) > 0 THEN FALSE
+                     ELSE sold_out_auto
+                 END
+             WHERE id = $1",
+        )
+        .bind(aid)
+        .bind(qty)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    sqlx::query("UPDATE orders SET stock_restored = TRUE WHERE id = $1")
+        .bind(order_id)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(true)
+}
+
+async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &str) -> Result<bool, AppError> {
+    match open_mode {
+        "open" => Ok(true),
+        "closed" => Ok(false),
+        _ => {
+            let now_wib = Utc::now() + Duration::hours(7);
+            let dow = now_wib.weekday().num_days_from_sunday() as i32;
+            let row = sqlx::query_as::<_, (bool, Option<NaiveTime>, Option<NaiveTime>)>(
+                "SELECT is_closed, open_time, close_time FROM business_hours WHERE day_of_week = $1",
+            )
+            .bind(dow)
+            .fetch_optional(&mut **tx)
+            .await?;
+
+            let Some((is_closed, Some(open_t), Some(close_t))) = row else {
+                return Ok(false);
+            };
+            if is_closed {
+                return Ok(false);
+            }
+            let cur = now_wib.time();
+            Ok(cur >= open_t && cur < close_t)
+        }
+    }
+}
+
+async fn generate_short_ref_tx(tx: &mut Transaction<'_, Postgres>) -> Result<String, AppError> {
+    for _ in 0..50 {
+        let rand_val = (Uuid::new_v4().as_u128() % 9000) as u32 + 1000;
+        let code = format!("DM-{rand_val}");
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders WHERE ref = $1)")
+            .bind(&code)
+            .fetch_one(&mut **tx)
+            .await?;
+        if !exists {
+            return Ok(code);
+        }
+    }
+    let tail = Utc::now().timestamp_millis().rem_euclid(1_000_000);
+    Ok(format!("DM-{tail:06}"))
+}
+
+pub async fn insert_order_tx(
+    pool: &PgPool,
+    customer_name: &str,
+    table_id: &str,
+    fulfillment: &str,
+    note: &str,
+    lines_in: &[OrderLineInput],
+    pay_method: &str,
+    source: &str,
+    cash_received_cents: Option<i32>,
+    created_by: Option<Uuid>,
+) -> Result<(Uuid, i32, String, i32, Option<String>, i64, bool), AppError> {
+    if customer_name.trim().is_empty() {
+        return Err(AppError::BadRequest("Nama pemesan wajib diisi".into()));
+    }
+    if lines_in.is_empty() {
+        return Err(AppError::BadRequest("Pesanan minimal memiliki 1 item".into()));
+    }
+    if !matches!(fulfillment, "delivery" | "pickup" | "takeaway") {
+        return Err(AppError::BadRequest("Tipe fulfillment tidak valid".into()));
+    }
+    if fulfillment == "delivery" && table_id.trim().is_empty() {
+        return Err(AppError::BadRequest("Nomor meja wajib dipilih untuk antar ke meja".into()));
+    }
+
+    let mut tx = pool.begin().await?;
+
+    let (open_mode, pay_window_mins, prep_mins): (String, i32, i32) = sqlx::query_as(
+        "SELECT open_mode, pay_window_minutes, prep_minutes FROM store_config LIMIT 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if source == "qr" && !is_store_open_tx(&mut tx, &open_mode).await? {
+        return Err(AppError::Unprocessable(
+            "Kedai sedang tutup saat ini".into(),
+            "STORE_CLOSED",
+        ));
+    }
+
+    // Lock involved menu items and addons in deterministic UUID order to prevent race conditions
+    let mut menu_id_set = BTreeSet::new();
+    let mut addon_id_set = BTreeSet::new();
+    for l in lines_in {
+        if l.qty <= 0 {
+            return Err(AppError::BadRequest("Kuantitas minimal 1".into()));
+        }
+        menu_id_set.insert(l.menu_item_id);
+        for aid in &l.addon_ids {
+            addon_id_set.insert(*aid);
+        }
+    }
+
+    struct LockedMenu {
+        slug: String,
+        name: String,
+        price_cents: i32,
+        available: bool,
+        stock: Option<i32>,
+        track_daily_stock: bool,
+        hpp_cents: i32,
+    }
+    struct LockedAddon {
+        slug: String,
+        name: String,
+        price_cents: i32,
+        available: bool,
+        stock: Option<i32>,
+        track_daily_stock: bool,
+        shared_stock_role: Option<String>,
+        hpp_cents: i32,
+    }
+
+    let mut menu_map: HashMap<Uuid, LockedMenu> = HashMap::new();
+    for mid in &menu_id_set {
+        type Row = (String, String, i32, bool, Option<i32>, bool, bool);
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT slug, name, price_cents, available, stock, track_daily_stock, is_archived
+             FROM menu_items WHERE id = $1 FOR UPDATE",
+        )
+        .bind(*mid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Menu tidak ditemukan".into()))?;
+
+        if row.6 {
+            return Err(AppError::Unprocessable(
+                format!("Menu '{}' sudah tidak tersedia", row.1),
+                "MENU_UNAVAILABLE",
+            ));
+        }
+
+        let hpp: i32 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT hpp_cents FROM product_costs WHERE menu_item_id = $1 ORDER BY effective_from DESC LIMIT 1), 0)",
+        )
+        .bind(*mid)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        menu_map.insert(
+            *mid,
+            LockedMenu {
+                slug: row.0,
+                name: row.1,
+                price_cents: row.2,
+                available: row.3,
+                stock: row.4,
+                track_daily_stock: row.5,
+                hpp_cents: hpp,
+            },
+        );
+    }
+
+    let mut addon_map: HashMap<Uuid, LockedAddon> = HashMap::new();
+    for aid in &addon_id_set {
+        type Row = (String, String, i32, bool, Option<i32>, bool, Option<String>, bool);
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT slug, name, price_cents, available, stock, track_daily_stock, shared_stock_role, is_archived
+             FROM addons WHERE id = $1 FOR UPDATE",
+        )
+        .bind(*aid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Add-on tidak ditemukan".into()))?;
+
+        if row.7 {
+            return Err(AppError::Unprocessable(
+                format!("Add-on '{}' sudah tidak tersedia", row.1),
+                "MENU_UNAVAILABLE",
+            ));
+        }
+
+        let hpp: i32 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT hpp_cents FROM addon_costs WHERE addon_id = $1 ORDER BY effective_from DESC LIMIT 1), 0)",
+        )
+        .bind(*aid)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        addon_map.insert(
+            *aid,
+            LockedAddon {
+                slug: row.0,
+                name: row.1,
+                price_cents: row.2,
+                available: row.3,
+                stock: row.4,
+                track_daily_stock: row.5,
+                shared_stock_role: row.6,
+                hpp_cents: hpp,
+            },
+        );
+    }
+
+    struct ResolvedLine {
+        variant_key: String,
+        name: String,
+        unit_price: i32,
+        qty: i32,
+        unit_hpp: i32,
+        addons: Vec<(String, i32)>,
+    }
+
+    let mut resolved = Vec::with_capacity(lines_in.len());
+    let mut total_cents: i32 = 0;
+    let mut usage = StockUsageSnapshot::default();
+
+    for l in lines_in {
+        let m = &menu_map[&l.menu_item_id];
+        if !m.available {
+            return Err(AppError::Unprocessable(
+                format!("Menu '{}' sedang habis", m.name),
+                "MENU_UNAVAILABLE",
+            ));
+        }
+
+        let mut unit_price = m.price_cents;
+        let mut unit_hpp = m.hpp_cents;
+        let mut addon_slugs = Vec::new();
+        let mut addons_resolved = Vec::new();
+        let mut rice_count: i32 = 0;
+        let mut egg_count: i32 = 0;
+
+        for aid in &l.addon_ids {
+            let a = &addon_map[aid];
+            if !a.available {
+                return Err(AppError::Unprocessable(
+                    format!("Add-on '{}' sedang habis", a.name),
+                    "MENU_UNAVAILABLE",
+                ));
+            }
+
+            match a.shared_stock_role.as_deref() {
+                Some("rice") => rice_count += 1,
+                Some("egg") => egg_count += 1,
+                _ => {
+                    let tracked = a.track_daily_stock || a.stock.is_some();
+                    if tracked {
+                        *usage.addon.entry(*aid).or_insert(0) += l.qty;
+                    }
+                }
+            }
+
+            unit_price += a.price_cents;
+            unit_hpp += a.hpp_cents;
+            addon_slugs.push(a.slug.clone());
+            addons_resolved.push((a.name.clone(), a.price_cents));
+        }
+
+        let menu_tracked = m.track_daily_stock || m.stock.is_some();
+        if menu_tracked {
+            let portions_per_unit = (1 + rice_count).max(1 + egg_count);
+            *usage.menu.entry(l.menu_item_id).or_insert(0) += portions_per_unit * l.qty;
+        }
+
+        addon_slugs.sort();
+        let variant_key = if addon_slugs.is_empty() {
+            m.slug.clone()
+        } else {
+            format!("{}+{}", m.slug, addon_slugs.join("+"))
+        };
+
+        total_cents += unit_price * l.qty;
+        resolved.push(ResolvedLine {
+            variant_key,
+            name: m.name.clone(),
+            unit_price,
+            qty: l.qty,
+            unit_hpp,
+            addons: addons_resolved,
+        });
+    }
+
+    // Validate stock availability across all lines
+    let mut shortages: Vec<String> = Vec::new();
+    for (mid, needed) in &usage.menu {
+        let m = &menu_map[mid];
+        if let Some(avail) = m.stock {
+            if avail < *needed {
+                shortages.push(format!("{} (sisa {})", m.name, avail.max(0)));
+            }
+        }
+    }
+    for (aid, needed) in &usage.addon {
+        let a = &addon_map[aid];
+        if let Some(avail) = a.stock {
+            if avail < *needed {
+                shortages.push(format!("{} (sisa {})", a.name, avail.max(0)));
+            }
+        }
+    }
+    if !shortages.is_empty() {
+        return Err(AppError::Unprocessable(
+            format!("Stok tidak cukup: {}", shortages.join(", ")),
+            "INSUFFICIENT_STOCK",
+        ));
+    }
+
+    // Deduct stock atomically
+    let mut any_stock_changed = false;
+    for (mid, needed) in &usage.menu {
+        if let Some(cur) = menu_map[mid].stock {
+            let next = (cur - *needed).max(0);
+            let sold_out = next <= 0;
+            sqlx::query(
+                "UPDATE menu_items
+                 SET stock = $2,
+                     available = CASE WHEN $3 THEN FALSE ELSE available END,
+                     sold_out_auto = CASE WHEN $3 THEN TRUE ELSE sold_out_auto END
+                 WHERE id = $1",
+            )
+            .bind(*mid)
+            .bind(next)
+            .bind(sold_out)
+            .execute(&mut *tx)
+            .await?;
+            any_stock_changed = true;
+        }
+    }
+    for (aid, needed) in &usage.addon {
+        if let Some(cur) = addon_map[aid].stock {
+            let next = (cur - *needed).max(0);
+            let sold_out = next <= 0;
+            sqlx::query(
+                "UPDATE addons
+                 SET stock = $2,
+                     available = CASE WHEN $3 THEN FALSE ELSE available END,
+                     sold_out_auto = CASE WHEN $3 THEN TRUE ELSE sold_out_auto END
+                 WHERE id = $1",
+            )
+            .bind(*aid)
+            .bind(next)
+            .bind(sold_out)
+            .execute(&mut *tx)
+            .await?;
+            any_stock_changed = true;
+        }
+    }
+
+    // Generate daily queue number under advisory lock
+    sqlx::query("SELECT pg_advisory_xact_lock(99887766)")
+        .execute(&mut *tx)
+        .await?;
+
+    let queue_number: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(queue_number), 0) + 1 FROM orders
+         WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let ref_code = generate_short_ref_tx(&mut tx).await?;
+    let qris_payload: Option<String> = None;
+
+    let (status, payment_status, cash_change, eta_at) = if source == "pos" {
+        let change = if pay_method == "cash" {
+            let received = cash_received_cents.unwrap_or(total_cents);
+            if received < total_cents {
+                return Err(AppError::BadRequest("Uang tunai kurang dari total pesanan".into()));
+            }
+            Some(received - total_cents)
+        } else {
+            None
+        };
+        let eta = Utc::now() + Duration::minutes(prep_mins as i64);
+        ("cooking", "paid", change, Some(eta))
+    } else {
+        ("waiting", "unpaid", None, None)
+    };
+
+    let order_id = Uuid::new_v4();
+    let pay_by = Utc::now() + Duration::minutes(pay_window_mins as i64);
+    let stock_json = serde_json::to_value(&usage).ok();
+
+    sqlx::query(
+        r#"
+        INSERT INTO orders (
+          id, queue_number, ref, customer_name, table_id, fulfillment, note,
+          total_cents, status, payment_status, pay_method, source,
+          qris_payload, pay_window_minutes, prep_minutes, pay_by, eta_at,
+          cash_received_cents, cash_change_cents, stock_deducted, created_by
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6::fulfillment_type, $7,
+          $8, $9::order_status, $10::payment_status, $11::pay_method, $12::order_source,
+          $13, $14, $15, $16, $17,
+          $18, $19, $20, $21
+        )
+        "#,
+    )
+    .bind(order_id)
+    .bind(queue_number)
+    .bind(&ref_code)
+    .bind(customer_name.trim())
+    .bind(table_id.trim())
+    .bind(fulfillment)
+    .bind(note.trim())
+    .bind(total_cents)
+    .bind(status)
+    .bind(payment_status)
+    .bind(pay_method)
+    .bind(source)
+    .bind(&qris_payload)
+    .bind(pay_window_mins)
+    .bind(prep_mins)
+    .bind(pay_by)
+    .bind(eta_at)
+    .bind(cash_received_cents)
+    .bind(cash_change)
+    .bind(&stock_json)
+    .bind(created_by)
+    .execute(&mut *tx)
+    .await?;
+
+    for line in resolved {
+        let line_id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO order_lines (id, order_id, variant_key, name, price_cents, qty, hpp_cents)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "#,
+        )
+        .bind(line_id)
+        .bind(order_id)
+        .bind(&line.variant_key)
+        .bind(&line.name)
+        .bind(line.unit_price)
+        .bind(line.qty)
+        .bind(line.unit_hpp)
+        .execute(&mut *tx)
+        .await?;
+
+        for (aname, aprice) in line.addons {
+            sqlx::query(
+                "INSERT INTO order_line_addons (order_line_id, addon_name, addon_price_cents) VALUES ($1, $2, $3)",
+            )
+            .bind(line_id)
+            .bind(aname)
+            .bind(aprice)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok((
+        order_id,
+        queue_number,
+        ref_code,
+        total_cents,
+        qris_payload,
+        pay_by.timestamp_millis(),
+        any_stock_changed,
+    ))
+}
+
+#[post("/orders")]
+pub async fn create_order(
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
+    body: web::Json<CreateOrderReq>,
+) -> Result<HttpResponse, AppError> {
+    let (order_id, queue_number, ref_code, total_cents, qris_payload, pay_by, stock_changed) =
+        insert_order_tx(
+            pool.get_ref(),
+            &body.customer_name,
+            &body.table_id,
+            &body.fulfillment,
+            &body.note,
+            &body.lines,
+            "qris",
+            "qr",
+            None,
+            None,
+        )
+        .await?;
+
+    hub.publish(
+        "order.created",
+        serde_json::json!({
+            "order_id": order_id,
+            "queue_number": queue_number,
+            "ref": ref_code,
+            "total_cents": total_cents,
+        }),
+    )
+    .await;
+
+    if stock_changed {
+        hub.publish("stock.updated", serde_json::json!({})).await;
+    }
+
+    push.notify_staff(
+        pool.get_ref(),
+        "Pesanan Baru Masuk",
+        &format!("Antrean #{queue_number:02} ({}) - Rp{total_cents}", body.customer_name.trim()),
+        "/owner/orders",
+        &format!("order-{order_id}"),
+    )
+    .await;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "id": order_id,
+        "queue_number": queue_number,
+        "ref": ref_code,
+        "total_cents": total_cents,
+        "qris_payload": qris_payload,
+        "pay_by": pay_by,
+        "status": "waiting",
+        "payment_status": "unpaid",
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct LookupOrderQuery {
+    #[serde(rename = "ref")]
+    pub ref_code: String,
+}
+
+#[get("/orders/lookup")]
+pub async fn lookup_order_by_ref(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    query: web::Query<LookupOrderQuery>,
+) -> Result<HttpResponse, AppError> {
+    let q = query
+        .ref_code
+        .trim()
+        .trim_start_matches('#')
+        .to_uppercase();
+    if q.is_empty() {
+        return Err(AppError::BadRequest("Kode order wajib diisi".into()));
+    }
+    let prefixed = format!("DM-{q}");
+
+    let order_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM orders WHERE UPPER(ref) = $1 OR UPPER(ref) = $2 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&q)
+    .bind(&prefixed)
+    .fetch_optional(pool.get_ref())
+    .await?;
+
+    let order_id = order_id.ok_or_else(|| {
+        AppError::NotFound(
+            "Kode order tidak ditemukan. Periksa kembali kode di struk atau bukti bayarmu.".into(),
+        )
+    })?;
+
+    let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    Ok(HttpResponse::Ok().json(dto))
+}
+
+async fn expire_order_if_lapsed(
+    pool: &PgPool,
+    hub: &RealtimeHub,
+    order_id: Uuid,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE orders
+         SET status = 'cancelled',
+             canceled = TRUE,
+             cancel_reason = 'Melewati batas waktu pembayaran',
+             canceled_at = NOW()
+         WHERE id = $1
+           AND source = 'qr'
+           AND status = 'waiting'
+           AND canceled = FALSE
+           AND payment_status IN ('unpaid', 'rejected')
+           AND pay_by <= NOW()",
+    )
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() > 0 {
+        let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+        tx.commit().await?;
+
+        hub.publish(
+            "order.cancelled",
+            serde_json::json!({
+                "order_id": order_id,
+                "cancel_reason": "Melewati batas waktu pembayaran",
+            }),
+        )
+        .await;
+        hub.publish(
+            "order.status_changed",
+            serde_json::json!({
+                "order_id": order_id,
+                "status": "cancelled",
+                "updated_at": Utc::now().timestamp_millis(),
+            }),
+        )
+        .await;
+        if restored {
+            hub.publish("stock.updated", serde_json::json!({})).await;
+        }
+    }
+
+    Ok(())
+}
+
+#[get("/orders/{id}")]
+pub async fn get_order(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let _ = expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), order_id).await;
+    let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    Ok(HttpResponse::Ok().json(dto))
+}
+
+#[post("/orders/{id}/expire")]
+pub async fn expire_order(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), order_id).await?;
+    let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    Ok(HttpResponse::Ok().json(dto))
+}
+
+#[derive(Deserialize)]
+pub struct UploadUrlReq {
+    pub content_type: String,
+    pub file_size_bytes: u64,
+}
+
+#[post("/orders/{id}/proof/upload-url")]
+pub async fn request_proof_upload_url(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    path: web::Path<Uuid>,
+    body: web::Json<UploadUrlReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let row = sqlx::query_as::<_, (String, String, chrono::DateTime<Utc>)>(
+        "SELECT status::text, payment_status::text, pay_by FROM orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(pool.get_ref())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    if row.0 == "cancelled" {
+        return Err(AppError::BadRequest("Pesanan sudah dibatalkan".into()));
+    }
+    if row.1 == "paid" || row.1 == "claimed" {
+        return Err(AppError::Unprocessable(
+            "Bukti pembayaran sudah pernah dikirim".into(),
+            "PROOF_ALREADY_SUBMITTED",
+        ));
+    }
+    if row.1 == "unpaid" && row.2 < Utc::now() {
+        return Err(AppError::Unprocessable(
+            "Waktu pembayaran telah habis".into(),
+            "PAY_WINDOW_EXPIRED",
+        ));
+    }
+
+    let presigned = r2
+        .presign_put(
+            UploadContext::OrderProof(order_id),
+            &body.content_type,
+            body.file_size_bytes,
+        )
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "upload_url": presigned.upload_url,
+        "object_key": presigned.object_key,
+        "expires_at": presigned.expires_at_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmProofReq {
+    pub object_key: String,
+}
+
+#[post("/orders/{id}/proof/confirm")]
+pub async fn confirm_proof(
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
+    path: web::Path<Uuid>,
+    body: web::Json<ConfirmProofReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let expected_prefix = format!("proofs/orders/{order_id}/");
+    if !body.object_key.starts_with(&expected_prefix) {
+        return Err(AppError::BadRequest("object_key tidak sesuai dengan order".into()));
+    }
+
+    let res = sqlx::query(
+        r#"
+        UPDATE orders
+        SET proof_object_key = $1,
+            proof_at = NOW(),
+            proof_expires_at = NOW() + INTERVAL '7 days',
+            payment_status = 'claimed',
+            proof_reject_reason = NULL
+        WHERE id = $2 AND status != 'cancelled' AND payment_status IN ('unpaid', 'rejected')
+        "#,
+    )
+    .bind(&body.object_key)
+    .bind(order_id)
+    .execute(pool.get_ref())
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::Unprocessable(
+            "Pesanan tidak ditemukan, dibatalkan, atau bukti sudah dikirim".into(),
+            "PROOF_ALREADY_SUBMITTED",
+        ));
+    }
+
+    let proof_at = Utc::now().timestamp_millis();
+    hub.publish(
+        "payment.claimed",
+        serde_json::json!({
+            "order_id": order_id,
+            "proof_at": proof_at,
+        }),
+    )
+    .await;
+
+    push.notify_staff(
+        pool.get_ref(),
+        "Bukti Pembayaran Masuk",
+        "Pelanggan telah mengirim bukti pembayaran QRIS. Silakan verifikasi.",
+        "/owner/orders",
+        &format!("proof-{order_id}"),
+    )
+    .await;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "payment_status": "claimed",
+        "proof_at": proof_at,
+    })))
+}
+
+#[post("/orders/{id}/disputes/proof/upload-url")]
+pub async fn request_dispute_proof_upload_url(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    path: web::Path<Uuid>,
+    body: web::Json<UploadUrlReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders WHERE id = $1)")
+        .bind(order_id)
+        .fetch_one(pool.get_ref())
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound("Pesanan tidak ditemukan".into()));
+    }
+
+    let presigned = r2
+        .presign_put(
+            UploadContext::DisputeProof(order_id),
+            &body.content_type,
+            body.file_size_bytes,
+        )
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "upload_url": presigned.upload_url,
+        "object_key": presigned.object_key,
+        "expires_at": presigned.expires_at_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateDisputeReq {
+    #[serde(rename = "type")]
+    pub kind: String, // "complain" | "refund"
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub reason_label: String,
+    pub description: String,
+    pub proof_object_key: Option<String>,
+    #[serde(default)]
+    pub proof_object_keys: Vec<String>,
+}
+
+fn default_reason_label(kind: &str, reason: &str) -> &'static str {
+    match (kind, reason) {
+        ("refund", "late") => "Pesanan melewati estimasi waktu",
+        ("refund", "damaged") => "Pesanan rusak",
+        ("refund", "wrong_order") => "Kesalahan pesanan (tidak sesuai paket dipilih)",
+        ("refund", _) => "Lainnya (dll)",
+        (_, "service") => "Pelayanan atau antrean",
+        (_, "food") => "Rasa atau kualitas makanan",
+        (_, "payment") => "Masalah pembayaran",
+        _ => "Lainnya",
+    }
+}
+
+#[post("/orders/{id}/disputes")]
+pub async fn create_dispute(
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+    body: web::Json<CreateDisputeReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    if !matches!(body.kind.as_str(), "complain" | "refund") {
+        return Err(AppError::BadRequest("Tipe sengketa tidak valid".into()));
+    }
+    let desc = body.description.trim();
+    if desc.len() < 10 {
+        return Err(AppError::BadRequest("Detail kendala minimal 10 karakter".into()));
+    }
+
+    let mut keys: Vec<String> = body
+        .proof_object_keys
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if keys.is_empty() {
+        if let Some(ref single) = body.proof_object_key {
+            let trimmed = single.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_string());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err(AppError::BadRequest("Minimal 1 foto bukti wajib dilampirkan".into()));
+    }
+    if keys.len() > 3 {
+        return Err(AppError::BadRequest("Maksimal 3 foto bukti".into()));
+    }
+
+    let expected_prefix = format!("proofs/disputes/{order_id}/");
+    for k in &keys {
+        if !k.starts_with(&expected_prefix) {
+            return Err(AppError::BadRequest("object_key bukti sengketa tidak valid".into()));
+        }
+    }
+
+    let order_row = sqlx::query_as::<_, (i32, String)>(
+        "SELECT total_cents, payment_status::text FROM orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(pool.get_ref())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    // Check duplicate active dispute of the same type
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM disputes
+            WHERE order_id = $1
+              AND type = $2::dispute_type
+              AND (status IN ('open', 'reviewing', 'approved') OR (type = 'refund' AND status = 'resolved'))
+        )",
+    )
+    .bind(order_id)
+    .bind(&body.kind)
+    .fetch_one(pool.get_ref())
+    .await?;
+
+    if blocked {
+        return Err(AppError::Conflict(
+            "Pengajuan serupa sedang diproses atau sudah diselesaikan".into(),
+        ));
+    }
+
+    // Whole-order refund only
+    let amount_cents = if body.kind == "refund" { order_row.0 } else { 0 };
+    let reason = if body.reason.trim().is_empty() {
+        "other".to_string()
+    } else {
+        body.reason.trim().to_string()
+    };
+    let reason_label = if body.reason_label.trim().is_empty() {
+        default_reason_label(&body.kind, &reason).to_string()
+    } else {
+        body.reason_label.trim().to_string()
+    };
+
+    let primary_key = keys.first().cloned();
+    let keys_json = serde_json::to_value(&keys).unwrap_or_else(|_| serde_json::json!([]));
+    let dispute_id = Uuid::new_v4();
+
+    sqlx::query(
+        r#"
+        INSERT INTO disputes (
+          id, order_id, type, status, amount_cents, reason, reason_label, description,
+          proof_object_key, photo_keys, proof_at, proof_expires_at
+        ) VALUES (
+          $1, $2, $3::dispute_type, 'open', $4, $5, $6, $7,
+          $8, $9, NOW(), NOW() + INTERVAL '30 days'
+        )
+        "#,
+    )
+    .bind(dispute_id)
+    .bind(order_id)
+    .bind(&body.kind)
+    .bind(amount_cents)
+    .bind(&reason)
+    .bind(&reason_label)
+    .bind(desc)
+    .bind(&primary_key)
+    .bind(&keys_json)
+    .execute(pool.get_ref())
+    .await?;
+
+    hub.publish(
+        "dispute.updated",
+        serde_json::json!({
+            "dispute_id": dispute_id,
+            "order_id": order_id,
+            "status": "open",
+        }),
+    )
+    .await;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "id": dispute_id,
+        "status": "open",
+        "amount_cents": amount_cents,
+    })))
+}
+
+#[post("/orders/{id}/disputes/{dispute_id}/confirm-received")]
+pub async fn confirm_dispute_received(
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<(Uuid, Uuid)>,
+) -> Result<HttpResponse, AppError> {
+    let (order_id, dispute_id) = path.into_inner();
+
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE disputes
+         SET status = 'resolved',
+             received_at = NOW(),
+             resolved_at = NOW(),
+             received_auto = FALSE
+         WHERE id = $1
+           AND order_id = $2
+           AND type = 'refund'
+           AND status = 'approved'
+           AND sent_at IS NOT NULL",
+    )
+    .bind(dispute_id)
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::BadRequest(
+            "Refund belum dikirim oleh kasir atau sudah dikonfirmasi".into(),
+        ));
+    }
+
+    reverse_order_commission_tx(&mut tx, order_id).await?;
+    tx.commit().await?;
+
+    hub.publish(
+        "dispute.updated",
+        serde_json::json!({
+            "dispute_id": dispute_id,
+            "order_id": order_id,
+            "status": "resolved",
+        }),
+    )
+    .await;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "status": "resolved",
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateReviewReq {
+    pub rating: i32,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub menu_ratings: Vec<MenuRatingInput>,
+}
+
+#[post("/orders/{id}/reviews")]
+pub async fn create_review(
+    pool: web::Data<PgPool>,
+    path: web::Path<Uuid>,
+    body: web::Json<CreateReviewReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    if !(1..=5).contains(&body.rating) {
+        return Err(AppError::BadRequest("Rating harus antara 1 sampai 5".into()));
+    }
+    for mr in &body.menu_ratings {
+        if !(1..=5).contains(&mr.rating) {
+            return Err(AppError::BadRequest("Rating menu harus antara 1 sampai 5".into()));
+        }
+    }
+
+    let menu_ratings_json =
+        serde_json::to_value(&body.menu_ratings).unwrap_or_else(|_| serde_json::json!([]));
+    let review_id = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO reviews (id, order_id, rating, comment, menu_ratings, status)
+         VALUES ($1, $2, $3, $4, $5, 'pending')
+         ON CONFLICT (order_id) DO UPDATE SET
+           rating = EXCLUDED.rating,
+           comment = EXCLUDED.comment,
+           menu_ratings = EXCLUDED.menu_ratings",
+    )
+    .bind(review_id)
+    .bind(order_id)
+    .bind(body.rating)
+    .bind(body.comment.trim())
+    .bind(&menu_ratings_json)
+    .execute(pool.get_ref())
+    .await?;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "id": review_id,
+        "rating": body.rating,
+        "status": "pending",
+    })))
+}

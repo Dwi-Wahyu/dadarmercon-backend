@@ -1,0 +1,150 @@
+name: Build & Deploy Backend API
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-dadarmercon-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    name: Build Static Musl Binary & Deploy to VPS
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against tracked secret files
+        run: |
+          if git ls-files | grep -E '(^|/)\.env(\.|$)|\.key$|\.pem$|secrets\.env$' | grep -vE '\.example$'; then
+            echo "❌ Tracked secret or .env file detected in repository! Aborting."
+            exit 1
+          fi
+
+      - name: Install build dependencies (musl-tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust toolchain (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace --lib
+
+      - name: Build static Linux musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CFLAGS_x86_64_unknown_linux_musl: "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify static binary & check for leaked credentials
+        run: |
+          BIN="target/x86_64-unknown-linux-musl/release/api"
+          test -x "${BIN}"
+          file "${BIN}"
+          if ldd "${BIN}" 2>&1 | grep -q "=> /"; then
+            echo "❌ Binary is dynamically linked! Expected static musl binary."
+            exit 1
+          fi
+          if strings "${BIN}" | grep -Eq "change-this-to-a-secure|your-secret-key|BEGIN [A-Z ]*PRIVATE KEY"; then
+            echo "❌ Potential credential string found inside compiled binary!"
+            exit 1
+          fi
+          echo "✅ Static musl verification & binary leak check passed."
+
+      - name: Validate deployment secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          : "${VPS_HOST:?Missing GitHub secret VPS_HOST}"
+          : "${VPS_USER:?Missing GitHub secret VPS_USER}"
+          : "${VPS_SSH_KEY:?Missing GitHub secret VPS_SSH_KEY}"
+
+      - name: Deploy binary & migrations atomically to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "${VPS_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 10 -H "${VPS_HOST}" >> ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+
+          SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          BASE="/home/${VPS_USER}/apps/api"
+          REL="${BASE}/releases/${RELEASE_SHA}"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "mkdir -p '${BASE}/shared/uploads' '${REL}/migrations'"
+          rsync -az -e "ssh ${SSH_OPTS}" "target/x86_64-unknown-linux-musl/release/api" "${VPS_USER}@${VPS_HOST}:${REL}/api.new"
+          rsync -az --delete -e "ssh ${SSH_OPTS}" "migrations/" "${VPS_USER}@${VPS_HOST}:${REL}/migrations/"
+
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "bash -s" -- "${BASE}" "${REL}" "${RELEASE_SHA}" "/home/${VPS_USER}/env/api.env" <<'EOF'
+          set -euo pipefail
+          BASE="$1"
+          REL="$2"
+          RELEASE_SHA="$3"
+          ENV_FILE="$4"
+          PREV="$(readlink -f "${BASE}/current" 2>/dev/null || true)"
+
+          mv "${REL}/api.new" "${REL}/api"
+          chmod +x "${REL}/api"
+          rm -rf "${REL}/uploads"
+          ln -sfn "${BASE}/shared/uploads" "${REL}/uploads"
+          if [ -f "${ENV_FILE}" ]; then
+            ln -sfn "${ENV_FILE}" "${REL}/.env"
+          fi
+
+          ln -sfn "${REL}" "${BASE}/current"
+          sudo systemctl restart dadarmercon-api
+
+          OK=0
+          for _ in $(seq 1 15); do
+            if curl -sf "http://127.0.0.1:8080/api/health" >/dev/null; then
+              OK=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "❌ API health check failed after restart! Rolling back..."
+            if [ -n "$PREV" ] && [ -d "$PREV" ] && [ "$PREV" != "$REL" ]; then
+              ln -sfn "$PREV" "${BASE}/current"
+              sudo systemctl restart dadarmercon-api || true
+            fi
+            exit 1
+          fi
+
+          cd "${BASE}/releases"
+          (ls -1dt */ 2>/dev/null | grep -v "^${RELEASE_SHA}/$" || true) | tail -n +3 | xargs -r rm -rf
+          echo "✅ dadarmercon-api deployed (${RELEASE_SHA}) and healthy."
+          EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/known_hosts

@@ -1,0 +1,21 @@
+[Unit]
+Description=DadarMercon Backend API Service (Rust Actix-Web)
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=dadarmerconvps
+Group=dadarmerconvps
+WorkingDirectory=/home/dadarmerconvps/apps/api/current
+EnvironmentFile=/home/dadarmerconvps/env/api.env
+ExecStart=/home/dadarmerconvps/apps/api/current/api
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dadarmercon-api
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+# Operating System & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+secrets.env
+
+# Rust Build Artifacts
+target/
+**/target/
+**/*.rs.bk
+*.bk
+
+# Runtime / Uploads / Logs
+uploads/
+*.log
+*.log.*
