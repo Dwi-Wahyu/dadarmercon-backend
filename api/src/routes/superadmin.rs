@@ -260,11 +260,11 @@ pub async fn list_billing(
         SELECT
             wb.id, wb.period_start, wb.period_end,
             wb.gross_fee_cents, wb.reversal_cents, wb.net_fee_cents,
-            wb.status::text, wb.paid_at, wb.proof_object_key, wb.notes,
+            wb.status::text AS status, wb.paid_at, wb.proof_object_key, wb.notes,
             wb.is_trial_waived, wb.simulated_fee_cents,
-            COALESCE((SELECT COUNT(*) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = FALSE), 0)::bigint,
-            COALESCE((SELECT SUM(bli.total_qty) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = FALSE), 0)::bigint,
-            COALESCE((SELECT SUM(bli.total_qty) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = TRUE), 0)::bigint
+            COALESCE((SELECT COUNT(*) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = FALSE), 0)::bigint AS total_billed_orders,
+            COALESCE((SELECT SUM(bli.total_qty) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = FALSE), 0)::bigint AS total_billed_qty,
+            COALESCE((SELECT SUM(bli.total_qty) FROM billing_line_items bli WHERE bli.billing_id = wb.id AND bli.is_free = TRUE), 0)::bigint AS total_free_qty
         FROM weekly_billings wb
         WHERE 1=1
         "#,
@@ -368,7 +368,7 @@ pub async fn get_billing_detail(
 
     let b = sqlx::query_as::<_, DetailBillingRow>(
         "SELECT id, period_start, period_end, gross_fee_cents, reversal_cents, net_fee_cents,
-                status::text, paid_at, proof_object_key, notes, is_trial_waived, simulated_fee_cents
+                status::text AS status, paid_at, proof_object_key, notes, is_trial_waived, simulated_fee_cents
          FROM weekly_billings WHERE id = $1",
     )
     .bind(billing_id)
