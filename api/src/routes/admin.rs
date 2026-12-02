@@ -2153,8 +2153,8 @@ pub async fn list_admin_disputes(
 
     let mut qb = QueryBuilder::new(
         r#"
-        SELECT d.id, d.order_id, o.ref, o.queue_number, o.customer_name, o.total_cents,
-               o.pay_method::text, d.type::text, d.status::text, d.amount_cents,
+        SELECT d.id, d.order_id, o.ref AS order_ref, o.queue_number, o.customer_name, o.total_cents AS order_total_cents,
+               o.pay_method::text AS pay_method, d.type::text AS kind, d.status::text AS status, d.amount_cents,
                d.reason, d.reason_label, d.description, d.proof_object_key, d.photo_keys,
                d.refund_amount_cents, d.resolution_note, d.reviewed_at, d.resolved_at,
                d.sent_at, d.received_at, d.received_auto, d.created_at, d.updated_at
@@ -2503,7 +2503,7 @@ pub async fn list_admin_reviews(
 
     let mut qb = QueryBuilder::new(
         r#"
-        SELECT r.id, r.order_id, o.ref, o.queue_number, o.customer_name,
+        SELECT r.id, r.order_id, o.ref AS order_ref, o.queue_number, o.customer_name,
                r.rating, r.comment, r.menu_ratings, r.status, r.featured,
                r.reply, r.replied_at, r.created_at
         FROM reviews r
