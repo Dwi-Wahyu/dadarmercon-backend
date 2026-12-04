@@ -20,6 +20,9 @@ fn default_30d() -> String {
     "30d".to_string()
 }
 
+pub const FIXED_FEE_PER_QTY: i32 = 500;
+pub const FIXED_FREE_THRESHOLD_QTY: i32 = 5;
+
 #[get("/superadmin/analytics")]
 pub async fn get_superadmin_analytics(
     user: AuthUser,
@@ -38,11 +41,11 @@ pub async fn get_superadmin_analytics(
     };
     let start_date = today - Duration::days(lookback_days);
 
-    let (fee_per_qty, free_threshold, is_trial): (i32, i32, bool) = sqlx::query_as(
-        "SELECT fee_per_qty_cents, free_threshold_qty, is_trial FROM platform_config LIMIT 1",
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_one(pool.get_ref())
+        .await?;
+    let fee_per_qty = FIXED_FEE_PER_QTY;
+    let free_threshold = FIXED_FREE_THRESHOLD_QTY;
 
     // Live calculation for today's unbilled done orders
     let today_orders = sqlx::query_as::<_, (Uuid, i64)>(
@@ -557,8 +560,8 @@ pub async fn get_platform_config(
 ) -> Result<HttpResponse, AppError> {
     user.require_superadmin()?;
 
-    let row = sqlx::query_as::<_, (Uuid, i32, i32, String, i32, bool)>(
-        "SELECT id, fee_per_qty_cents, free_threshold_qty, billing_period, overdue_after_days, is_trial
+    let row = sqlx::query_as::<_, (Uuid, String, i32, bool)>(
+        "SELECT id, billing_period, overdue_after_days, is_trial
          FROM platform_config LIMIT 1",
     )
     .fetch_one(pool.get_ref())
@@ -566,19 +569,16 @@ pub async fn get_platform_config(
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "id": row.0,
-        "fee_per_qty_cents": row.1,
-        "free_threshold_qty": row.2,
-        "billing_period": row.3,
-        "overdue_after_days": row.4,
-        "is_trial": row.5,
+        "fee_per_qty_cents": FIXED_FEE_PER_QTY,
+        "free_threshold_qty": FIXED_FREE_THRESHOLD_QTY,
+        "billing_period": row.1,
+        "overdue_after_days": row.2,
+        "is_trial": row.3,
     })))
 }
 
 #[derive(Deserialize)]
 pub struct UpdatePlatformConfigReq {
-    pub fee_per_qty_cents: Option<i32>,
-    pub free_threshold_qty: Option<i32>,
-    pub overdue_after_days: Option<i32>,
     pub is_trial: Option<bool>,
 }
 
@@ -591,22 +591,6 @@ pub async fn update_platform_config(
 ) -> Result<HttpResponse, AppError> {
     user.require_superadmin()?;
 
-    if let Some(fee) = body.fee_per_qty_cents {
-        if fee < 0 {
-            return Err(AppError::BadRequest("fee_per_qty_cents tidak boleh negatif".into()));
-        }
-    }
-    if let Some(th) = body.free_threshold_qty {
-        if th < 1 {
-            return Err(AppError::BadRequest("free_threshold_qty minimal 1".into()));
-        }
-    }
-    if let Some(days) = body.overdue_after_days {
-        if days < 1 {
-            return Err(AppError::BadRequest("overdue_after_days minimal 1".into()));
-        }
-    }
-
     let id: Uuid = sqlx::query_scalar("SELECT id FROM platform_config LIMIT 1")
         .fetch_one(pool.get_ref())
         .await?;
@@ -614,17 +598,15 @@ pub async fn update_platform_config(
     sqlx::query(
         r#"
         UPDATE platform_config SET
-            fee_per_qty_cents = COALESCE($2, fee_per_qty_cents),
-            free_threshold_qty = COALESCE($3, free_threshold_qty),
-            overdue_after_days = COALESCE($4, overdue_after_days),
-            is_trial = COALESCE($5, is_trial)
+            fee_per_qty_cents = $2,
+            free_threshold_qty = $3,
+            is_trial = COALESCE($4, is_trial)
         WHERE id = $1
         "#,
     )
     .bind(id)
-    .bind(body.fee_per_qty_cents)
-    .bind(body.free_threshold_qty)
-    .bind(body.overdue_after_days)
+    .bind(FIXED_FEE_PER_QTY)
+    .bind(FIXED_FREE_THRESHOLD_QTY)
     .bind(body.is_trial)
     .execute(pool.get_ref())
     .await?;

@@ -103,6 +103,7 @@ pub struct OrderDto {
     pub payment_status: String,
     pub pay_method: String,
     pub source: String,
+    pub profit_mode: String,
     pub qris_payload: Option<String>,
     pub pay_by: i64,
     pub eta_at: Option<i64>,
@@ -180,6 +181,7 @@ pub async fn build_order_dto(
         payment_status: String,
         pay_method: String,
         source: String,
+        profit_mode: String,
         qris_payload: Option<String>,
         pay_by: chrono::DateTime<Utc>,
         eta_at: Option<chrono::DateTime<Utc>>,
@@ -198,7 +200,7 @@ pub async fn build_order_dto(
     let row = sqlx::query_as::<_, OrderRow>(
         r#"
         SELECT id, queue_number, ref AS ref_code, customer_name, table_id, fulfillment::text AS fulfillment, note, total_cents,
-               status::text AS status, payment_status::text AS payment_status, pay_method::text AS pay_method, source::text AS source, qris_payload,
+               status::text AS status, payment_status::text AS payment_status, pay_method::text AS pay_method, source::text AS source, profit_mode, qris_payload,
                pay_by, eta_at, proof_at, proof_object_key, proof_reject_reason,
                cancel_reason, cash_received_cents, cash_change_cents,
                refund_amount_cents, stock_restored,
@@ -352,6 +354,7 @@ pub async fn build_order_dto(
         payment_status: row.payment_status,
         pay_method: row.pay_method,
         source: row.source,
+        profit_mode: row.profit_mode,
         qris_payload: row.qris_payload,
         pay_by: row.pay_by.timestamp_millis(),
         eta_at: row.eta_at.map(|d| d.timestamp_millis()),
@@ -459,7 +462,7 @@ pub async fn restore_order_stock_tx(
     Ok(true)
 }
 
-async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &str) -> Result<bool, AppError> {
+pub async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &str) -> Result<bool, AppError> {
     match open_mode {
         "open" => Ok(true),
         "closed" => Ok(false),
@@ -528,8 +531,8 @@ pub async fn insert_order_tx(
 
     let mut tx = pool.begin().await?;
 
-    let (open_mode, pay_window_mins, prep_mins): (String, i32, i32) = sqlx::query_as(
-        "SELECT open_mode, pay_window_minutes, prep_minutes FROM store_config LIMIT 1",
+    let (open_mode, pay_window_mins, prep_mins, profit_mode): (String, i32, i32, String) = sqlx::query_as(
+        "SELECT open_mode, pay_window_minutes, prep_minutes, profit_mode FROM store_config LIMIT 1",
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -839,14 +842,14 @@ pub async fn insert_order_tx(
         r#"
         INSERT INTO orders (
           id, queue_number, ref, customer_name, table_id, fulfillment, note,
-          total_cents, status, payment_status, pay_method, source,
+          total_cents, status, payment_status, pay_method, source, profit_mode,
           qris_payload, pay_window_minutes, prep_minutes, pay_by, eta_at,
           cash_received_cents, cash_change_cents, stock_deducted, created_by
         ) VALUES (
           $1, $2, $3, $4, $5, $6::fulfillment_type, $7,
-          $8, $9::order_status, $10::payment_status, $11::pay_method, $12::order_source,
-          $13, $14, $15, $16, $17,
-          $18, $19, $20, $21
+          $8, $9::order_status, $10::payment_status, $11::pay_method, $12::order_source, $13,
+          $14, $15, $16, $17, $18,
+          $19, $20, $21, $22
         )
         "#,
     )
@@ -862,6 +865,7 @@ pub async fn insert_order_tx(
     .bind(payment_status)
     .bind(pay_method)
     .bind(source)
+    .bind(&profit_mode)
     .bind(&qris_payload)
     .bind(pay_window_mins)
     .bind(prep_mins)

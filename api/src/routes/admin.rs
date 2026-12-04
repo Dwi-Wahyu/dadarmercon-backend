@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::routes::orders::{
-    build_order_dto, insert_order_tx, restore_order_stock_tx, OrderDto, OrderLineInput,
-    UploadUrlReq,
+    build_order_dto, insert_order_tx, is_store_open_tx, restore_order_stock_tx, OrderDto,
+    OrderLineInput, UploadUrlReq,
 };
 use crate::routes::public::{BusinessHourDto, CategoryRef};
 use crate::services::auth::AuthUser;
@@ -11,9 +11,10 @@ use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
 use actix_web::{delete, get, patch, post, put, web, HttpResponse};
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
+use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, QueryBuilder};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 // ============================================================
@@ -37,6 +38,7 @@ pub struct AdminConfigDto {
     pub receipt_footer: String,
     pub sound_order: bool,
     pub sound_proof: bool,
+    pub profit_mode: String,
     pub business_hours: Vec<BusinessHourDto>,
 }
 
@@ -64,11 +66,13 @@ pub async fn get_config(
         receipt_footer: String,
         sound_order: bool,
         sound_proof: bool,
+        profit_mode: String,
     }
 
     let cfg = sqlx::query_as::<_, CfgRow>(
         "SELECT id, store_name, location, wa_number, qris_static, qris_nmid, qris_image_key,
-                open_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof
+                open_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
+                profit_mode
          FROM store_config LIMIT 1",
     )
     .fetch_one(pool.get_ref())
@@ -111,6 +115,7 @@ pub async fn get_config(
         receipt_footer: cfg.receipt_footer,
         sound_order: cfg.sound_order,
         sound_proof: cfg.sound_proof,
+        profit_mode: cfg.profit_mode,
         business_hours,
     }))
 }
@@ -130,6 +135,7 @@ pub struct UpdateConfigReq {
     pub receipt_footer: Option<String>,
     pub sound_order: Option<bool>,
     pub sound_proof: Option<bool>,
+    pub profit_mode: Option<String>,
 }
 
 #[patch("/config")]
@@ -151,7 +157,8 @@ pub async fn update_config(
         || body.pay_window_minutes.is_some()
         || body.prep_minutes.is_some()
         || body.receipt_footer.is_some()
-        || body.closed_note.is_some();
+        || body.closed_note.is_some()
+        || body.profit_mode.is_some();
     if has_owner_fields {
         user.require_owner()?;
     }
@@ -159,6 +166,12 @@ pub async fn update_config(
     if let Some(ref mode) = body.open_mode {
         if !matches!(mode.as_str(), "auto" | "open" | "closed") {
             return Err(AppError::BadRequest("open_mode harus auto, open, atau closed".into()));
+        }
+    }
+
+    if let Some(ref pm) = body.profit_mode {
+        if !matches!(pm.as_str(), "COGS" | "DAILY_PURCHASE") {
+            return Err(AppError::BadRequest("profit_mode harus COGS atau DAILY_PURCHASE".into()));
         }
     }
 
@@ -193,9 +206,26 @@ pub async fn update_config(
         }
     }
 
-    let cfg_id: Uuid = sqlx::query_scalar("SELECT id FROM store_config LIMIT 1")
-        .fetch_one(pool.get_ref())
-        .await?;
+    let mut tx = pool.begin().await?;
+
+    let (cfg_id, cur_open_mode, cur_profit_mode): (Uuid, String, String) = sqlx::query_as(
+        "SELECT id, open_mode, profit_mode FROM store_config LIMIT 1 FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if let Some(ref next_pm) = body.profit_mode {
+        if next_pm != &cur_profit_mode {
+            let effective_open_mode = body.open_mode.as_deref().unwrap_or(&cur_open_mode);
+            if is_store_open_tx(&mut tx, effective_open_mode).await? {
+                return Err(AppError::Unprocessable(
+                    "Mode perhitungan laba hanya dapat diubah saat kedai tutup atau di luar jam operasional."
+                        .into(),
+                    "STORE_OPEN_FOR_PROFIT_MODE",
+                ));
+            }
+        }
+    }
 
     sqlx::query(
         r#"
@@ -211,7 +241,8 @@ pub async fn update_config(
             prep_minutes       = COALESCE($10, prep_minutes),
             receipt_footer     = COALESCE($11, receipt_footer),
             sound_order        = COALESCE($12, sound_order),
-            sound_proof        = COALESCE($13, sound_proof)
+            sound_proof        = COALESCE($13, sound_proof),
+            profit_mode        = COALESCE($14, profit_mode)
         WHERE id = $1
         "#,
     )
@@ -228,7 +259,8 @@ pub async fn update_config(
     .bind(body.receipt_footer.as_deref().map(str::trim))
     .bind(body.sound_order)
     .bind(body.sound_proof)
-    .execute(pool.get_ref())
+    .bind(body.profit_mode.as_deref())
+    .execute(&mut *tx)
     .await?;
 
     if let Some(ref key) = body.qris_image_key {
@@ -237,10 +269,11 @@ pub async fn update_config(
         sqlx::query("UPDATE store_config SET qris_image_key = $2 WHERE id = $1")
             .bind(cfg_id)
             .bind(next_key)
-            .execute(pool.get_ref())
+            .execute(&mut *tx)
             .await?;
     }
 
+    tx.commit().await?;
     hub.publish("store.config_updated", serde_json::json!({})).await;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
@@ -439,19 +472,25 @@ pub struct AdminOrderDto {
     pub eta_adjusted: bool,
 }
 
-#[get("/admin/orders")]
-pub async fn list_admin_orders(
-    user: AuthUser,
-    pool: web::Data<PgPool>,
-    r2: web::Data<R2Service>,
-    query: web::Query<AdminOrdersQuery>,
-) -> Result<HttpResponse, AppError> {
-    user.require_staff()?;
+#[derive(Serialize)]
+pub struct AdminOrdersSummaryDto {
+    pub done_count: i64,
+    pub cancelled_count: i64,
+    pub revenue_cents: i64,
+    pub cogs_cost_cents: i64,
+    pub daily_purchase_cost_cents: i64,
+    pub total_cost_cents: i64,
+    pub profit_cents: i64,
+    pub sim_fee_cents: i64,
+    pub cogs_orders_count: i64,
+    pub daily_purchase_orders_count: i64,
+    pub is_filtered_subset: bool,
+}
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 200);
-    let offset = (page - 1) * per_page;
-
+fn parse_order_filters(
+    query: &AdminOrdersQuery,
+) -> Result<(Option<Vec<String>>, Option<Vec<String>>, Option<NaiveDate>, Option<NaiveDate>), AppError>
+{
     let status_list: Option<Vec<String>> = query.status.as_ref().map(|s| {
         s.split(',')
             .map(|v| v.trim().to_string())
@@ -464,7 +503,6 @@ pub async fn list_admin_orders(
             .filter(|v| matches!(v.as_str(), "unpaid" | "claimed" | "paid" | "rejected"))
             .collect()
     });
-
     let date_from = query
         .date_from
         .as_deref()
@@ -479,61 +517,157 @@ pub async fn list_admin_orders(
         .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
         .transpose()
         .map_err(|_| AppError::BadRequest("Format date_to harus YYYY-MM-DD".into()))?;
+    Ok((status_list, payment_list, date_from, date_to))
+}
+
+fn push_order_filters<'a>(
+    qb: &mut QueryBuilder<'a, sqlx::Postgres>,
+    status_list: &Option<Vec<String>>,
+    payment_list: &Option<Vec<String>>,
+    source: &Option<String>,
+    date_from: Option<NaiveDate>,
+    date_to: Option<NaiveDate>,
+    q: &Option<String>,
+) {
+    if let Some(ref statuses) = status_list {
+        if !statuses.is_empty() {
+            qb.push(" AND o.status::text = ANY(");
+            qb.push_bind(statuses.clone());
+            qb.push(")");
+        }
+    }
+    if let Some(ref payments) = payment_list {
+        if !payments.is_empty() {
+            qb.push(" AND o.payment_status::text = ANY(");
+            qb.push_bind(payments.clone());
+            qb.push(")");
+        }
+    }
+    if let Some(ref src) = source {
+        if matches!(src.as_str(), "qr" | "pos") {
+            qb.push(" AND o.source::text = ");
+            qb.push_bind(src.clone());
+        }
+    }
+    if let Some(df) = date_from {
+        qb.push(" AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date >= ");
+        qb.push_bind(df);
+    }
+    if let Some(dt) = date_to {
+        qb.push(" AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date <= ");
+        qb.push_bind(dt);
+    }
+    if let Some(ref q_raw) = q {
+        let trimmed = q_raw.trim();
+        if !trimmed.is_empty() {
+            let pat = format!("%{trimmed}%");
+            let num_q = trimmed.trim_start_matches('#');
+            qb.push(" AND (o.customer_name ILIKE ");
+            qb.push_bind(pat.clone());
+            qb.push(" OR o.ref ILIKE ");
+            qb.push_bind(pat);
+            if !num_q.is_empty() && num_q.chars().all(|c| c.is_ascii_digit()) {
+                let q_num_pat = format!("%{num_q}%");
+                qb.push(" OR LPAD(o.queue_number::text, 2, '0') ILIKE ");
+                qb.push_bind(q_num_pat);
+            }
+            qb.push(")");
+        }
+    }
+}
+
+async fn compute_daily_purchase_total(
+    pool: &PgPool,
+    date_from: Option<NaiveDate>,
+    date_to: Option<NaiveDate>,
+) -> Result<i64, AppError> {
+    let mut qb = QueryBuilder::new(
+        "SELECT COALESCE(SUM(total_cost_cents), 0)::bigint FROM daily_purchase_logs WHERE 1=1",
+    );
+    if let Some(df) = date_from {
+        qb.push(" AND purchase_date >= ");
+        qb.push_bind(df);
+    }
+    if let Some(dt) = date_to {
+        qb.push(" AND purchase_date <= ");
+        qb.push_bind(dt);
+    }
+    let sum: i64 = qb.build_query_scalar().fetch_one(pool).await?;
+    Ok(sum)
+}
+
+#[get("/admin/orders")]
+pub async fn list_admin_orders(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    query: web::Query<AdminOrdersQuery>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query.per_page.unwrap_or(20).clamp(1, 200);
+    let offset = (page - 1) * per_page;
+
+    let (status_list, payment_list, date_from, date_to) = parse_order_filters(&query)?;
 
     let mut count_qb = QueryBuilder::new("SELECT COUNT(*)::bigint FROM orders o WHERE 1=1");
+    let mut summary_qb = QueryBuilder::new(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE o.status = 'done')::bigint AS done_count,
+            COUNT(*) FILTER (WHERE o.status = 'cancelled')::bigint AS cancelled_count,
+            COALESCE(SUM(o.total_cents - o.refund_amount_cents) FILTER (WHERE o.status = 'done'), 0)::bigint AS revenue_cents,
+            COALESCE(SUM(ol_agg.hpp) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS'), 0)::bigint AS cogs_cost_cents,
+            COALESCE(SUM(CASE WHEN o.status = 'done' THEN (CASE WHEN ol_agg.qty > 5 THEN 0 ELSE ol_agg.qty * 500 END) ELSE 0 END), 0)::bigint AS sim_fee_cents,
+            COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS')::bigint AS cogs_orders_count,
+            COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'DAILY_PURCHASE')::bigint AS daily_purchase_orders_count
+        FROM orders o
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(SUM(ol.hpp_cents * ol.qty), 0)::bigint AS hpp,
+                   COALESCE(SUM(ol.qty), 0)::bigint AS qty
+            FROM order_lines ol WHERE ol.order_id = o.id
+        ) ol_agg ON TRUE
+        WHERE 1=1
+        "#,
+    );
     let mut data_qb = QueryBuilder::new(
         "SELECT o.id, o.refund_amount_cents, o.eta_adjusted,
                 COALESCE((SELECT SUM(ol.hpp_cents * ol.qty)::int FROM order_lines ol WHERE ol.order_id = o.id), 0)
          FROM orders o WHERE 1=1",
     );
 
-    macro_rules! apply_filters {
-        ($qb:expr) => {
-            if let Some(ref statuses) = status_list {
-                if !statuses.is_empty() {
-                    $qb.push(" AND o.status::text = ANY(");
-                    $qb.push_bind(statuses.clone());
-                    $qb.push(")");
-                }
-            }
-            if let Some(ref payments) = payment_list {
-                if !payments.is_empty() {
-                    $qb.push(" AND o.payment_status::text = ANY(");
-                    $qb.push_bind(payments.clone());
-                    $qb.push(")");
-                }
-            }
-            if let Some(ref src) = query.source {
-                if matches!(src.as_str(), "qr" | "pos") {
-                    $qb.push(" AND o.source::text = ");
-                    $qb.push_bind(src.clone());
-                }
-            }
-            if let Some(df) = date_from {
-                $qb.push(" AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date >= ");
-                $qb.push_bind(df);
-            }
-            if let Some(dt) = date_to {
-                $qb.push(" AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date <= ");
-                $qb.push_bind(dt);
-            }
-            if let Some(ref q) = query.q {
-                let pat = format!("%{}%", q.trim());
-                if !q.trim().is_empty() {
-                    $qb.push(" AND (o.customer_name ILIKE ");
-                    $qb.push_bind(pat.clone());
-                    $qb.push(" OR o.ref ILIKE ");
-                    $qb.push_bind(pat);
-                    $qb.push(")");
-                }
-            }
-        };
-    }
-
-    apply_filters!(count_qb);
-    apply_filters!(data_qb);
+    push_order_filters(&mut count_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
+    push_order_filters(&mut summary_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
+    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
 
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool.get_ref()).await?;
+
+    #[derive(sqlx::FromRow)]
+    struct SummaryRow {
+        done_count: i64,
+        cancelled_count: i64,
+        revenue_cents: i64,
+        cogs_cost_cents: i64,
+        sim_fee_cents: i64,
+        cogs_orders_count: i64,
+        daily_purchase_orders_count: i64,
+    }
+    let srow: SummaryRow = summary_qb.build_query_as().fetch_one(pool.get_ref()).await?;
+
+    let is_filtered_subset = query.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || query.source.as_deref().is_some_and(|s| matches!(s, "qr" | "pos"))
+        || status_list
+            .as_ref()
+            .is_some_and(|st| !st.is_empty() && !st.iter().any(|x| x == "done"));
+
+    let daily_purchase_cost_cents = if is_filtered_subset {
+        0
+    } else {
+        compute_daily_purchase_total(pool.get_ref(), date_from, date_to).await?
+    };
+    let total_cost_cents = srow.cogs_cost_cents + daily_purchase_cost_cents;
+    let profit_cents = srow.revenue_cents - total_cost_cents;
 
     data_qb.push(" ORDER BY o.created_at DESC LIMIT ");
     data_qb.push_bind(per_page);
@@ -560,7 +694,542 @@ pub async fn list_admin_orders(
         "total": total,
         "page": page,
         "per_page": per_page,
+        "summary": AdminOrdersSummaryDto {
+            done_count: srow.done_count,
+            cancelled_count: srow.cancelled_count,
+            revenue_cents: srow.revenue_cents,
+            cogs_cost_cents: srow.cogs_cost_cents,
+            daily_purchase_cost_cents,
+            total_cost_cents,
+            profit_cents,
+            sim_fee_cents: srow.sim_fee_cents,
+            cogs_orders_count: srow.cogs_orders_count,
+            daily_purchase_orders_count: srow.daily_purchase_orders_count,
+            is_filtered_subset,
+        }
     })))
+}
+
+#[get("/admin/orders/export")]
+pub async fn export_admin_orders_xlsx(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    query: web::Query<AdminOrdersQuery>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+
+    let (status_list, payment_list, date_from, date_to) = parse_order_filters(&query)?;
+    let (store_name, profit_mode): (String, String) =
+        sqlx::query_as("SELECT store_name, profit_mode FROM store_config LIMIT 1")
+            .fetch_one(pool.get_ref())
+            .await?;
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_one(pool.get_ref())
+        .await?;
+
+    let mut data_qb = QueryBuilder::new(
+        r#"
+        SELECT
+            o.id, o.queue_number, o.ref, o.customer_name, o.table_id,
+            o.fulfillment::text AS fulfillment, o.note, o.total_cents,
+            o.refund_amount_cents, o.status::text AS status, o.pay_method::text AS pay_method,
+            o.source::text AS source, o.profit_mode, o.cancel_reason,
+            (o.created_at AT TIME ZONE 'Asia/Jakarta') AS created_wib,
+            COALESCE(ol_agg.hpp, 0)::int AS hpp_cents,
+            COALESCE(ol_agg.qty, 0)::int AS total_qty
+        FROM orders o
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(SUM(ol.hpp_cents * ol.qty), 0)::bigint AS hpp,
+                   COALESCE(SUM(ol.qty), 0)::bigint AS qty
+            FROM order_lines ol WHERE ol.order_id = o.id
+        ) ol_agg ON TRUE
+        WHERE 1=1
+        "#,
+    );
+    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
+    data_qb.push(" ORDER BY o.created_at DESC LIMIT 5000");
+
+    #[derive(sqlx::FromRow)]
+    struct ExportOrderRow {
+        id: Uuid,
+        queue_number: i32,
+        #[sqlx(rename = "ref")]
+        ref_code: String,
+        customer_name: String,
+        table_id: String,
+        fulfillment: String,
+        note: String,
+        total_cents: i32,
+        refund_amount_cents: i32,
+        status: String,
+        pay_method: String,
+        source: String,
+        profit_mode: String,
+        cancel_reason: Option<String>,
+        created_wib: chrono::NaiveDateTime,
+        hpp_cents: i32,
+        total_qty: i32,
+    }
+
+    let order_rows: Vec<ExportOrderRow> = data_qb.build_query_as().fetch_all(pool.get_ref()).await?;
+
+    let order_ids: Vec<Uuid> = order_rows.iter().map(|r| r.id).collect();
+    let mut items_map: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if !order_ids.is_empty() {
+        let line_rows = sqlx::query_as::<_, (Uuid, Uuid, String, i32)>(
+            "SELECT id, order_id, name, qty FROM order_lines WHERE order_id = ANY($1) ORDER BY created_at",
+        )
+        .bind(&order_ids)
+        .fetch_all(pool.get_ref())
+        .await?;
+
+        let line_ids: Vec<Uuid> = line_rows.iter().map(|l| l.0).collect();
+        let mut addon_map: HashMap<Uuid, Vec<String>> = HashMap::new();
+        if !line_ids.is_empty() {
+            let addon_rows = sqlx::query_as::<_, (Uuid, String)>(
+                "SELECT order_line_id, addon_name FROM order_line_addons WHERE order_line_id = ANY($1)",
+            )
+            .bind(&line_ids)
+            .fetch_all(pool.get_ref())
+            .await?;
+            for (lid, aname) in addon_rows {
+                addon_map.entry(lid).or_default().push(aname);
+            }
+        }
+
+        for (lid, oid, name, qty) in line_rows {
+            let addons = addon_map.remove(&lid).unwrap_or_default();
+            let text = if addons.is_empty() {
+                format!("{qty}x {name}")
+            } else {
+                format!("{qty}x {name} (+{})", addons.join(", "))
+            };
+            items_map.entry(oid).or_default().push(text);
+        }
+    }
+
+    let is_filtered_subset = query.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || query.source.as_deref().is_some_and(|s| matches!(s, "qr" | "pos"))
+        || status_list
+            .as_ref()
+            .is_some_and(|st| !st.is_empty() && !st.iter().any(|x| x == "done"));
+
+    #[derive(sqlx::FromRow)]
+    struct DailyPurchaseExportRow {
+        purchase_date: NaiveDate,
+        total_cost_cents: i32,
+        notes: String,
+        created_wib: chrono::NaiveDateTime,
+        username: Option<String>,
+    }
+
+    let mut dp_qb = QueryBuilder::new(
+        r#"
+        SELECT d.purchase_date, d.total_cost_cents, d.notes,
+               (d.created_at AT TIME ZONE 'Asia/Jakarta') AS created_wib,
+               u.username
+        FROM daily_purchase_logs d
+        LEFT JOIN users u ON u.id = d.created_by
+        WHERE 1=1
+        "#,
+    );
+    if let Some(df) = date_from {
+        dp_qb.push(" AND d.purchase_date >= ");
+        dp_qb.push_bind(df);
+    }
+    if let Some(dt) = date_to {
+        dp_qb.push(" AND d.purchase_date <= ");
+        dp_qb.push_bind(dt);
+    }
+    dp_qb.push(" ORDER BY d.purchase_date DESC, d.created_at DESC");
+
+    let dp_rows: Vec<DailyPurchaseExportRow> = if is_filtered_subset {
+        Vec::new()
+    } else {
+        dp_qb.build_query_as().fetch_all(pool.get_ref()).await?
+    };
+
+    // Build Excel Workbook
+    let mut wb = Workbook::new();
+
+    let title_fmt = Format::new()
+        .set_bold()
+        .set_font_size(14)
+        .set_font_color(Color::RGB(0x450A0A));
+    let subtitle_fmt = Format::new()
+        .set_font_size(10)
+        .set_font_color(Color::RGB(0x475569));
+    let header_fmt = Format::new()
+        .set_bold()
+        .set_font_size(10)
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0xAB0000))
+        .set_border(FormatBorder::Thin)
+        .set_align(FormatAlign::Center);
+    let label_bold_fmt = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_background_color(Color::RGB(0xFEF2F2));
+    let text_fmt = Format::new().set_border(FormatBorder::Thin);
+    let wrap_fmt = Format::new().set_border(FormatBorder::Thin).set_text_wrap();
+    let center_fmt = Format::new()
+        .set_border(FormatBorder::Thin)
+        .set_align(FormatAlign::Center);
+    let rp_fmt = Format::new()
+        .set_border(FormatBorder::Thin)
+        .set_num_format("#,##0");
+    let rp_bold_fmt = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_background_color(Color::RGB(0xFEF2F2))
+        .set_num_format("#,##0");
+    let profit_fmt = Format::new()
+        .set_bold()
+        .set_font_color(Color::RGB(0x15803D))
+        .set_border(FormatBorder::Thin)
+        .set_background_color(Color::RGB(0xDCFCE7))
+        .set_num_format("#,##0");
+    let int_fmt = Format::new()
+        .set_border(FormatBorder::Thin)
+        .set_align(FormatAlign::Center)
+        .set_num_format("#,##0");
+    let total_label_fmt = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_background_color(Color::RGB(0xF1F5F9));
+    let total_rp_fmt = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_background_color(Color::RGB(0xF1F5F9))
+        .set_num_format("#,##0");
+
+    // Aggregate metrics and per-day summary
+    #[derive(Default)]
+    struct DayAgg {
+        done_count: i64,
+        cancel_count: i64,
+        cogs_orders: i64,
+        dp_orders: i64,
+        revenue: i64,
+        cogs_hpp: i64,
+        dp_cost: i64,
+        fee: i64,
+    }
+    let mut day_map: BTreeMap<NaiveDate, DayAgg> = BTreeMap::new();
+
+    let mut done_count: i64 = 0;
+    let mut cancel_count: i64 = 0;
+    let mut total_rev: i64 = 0;
+    let mut cogs_rev: i64 = 0;
+    let mut cogs_hpp: i64 = 0;
+    let mut dp_rev: i64 = 0;
+    let mut total_fee: i64 = 0;
+
+    for r in &order_rows {
+        let dt = r.created_wib.date();
+        let entry = day_map.entry(dt).or_default();
+        if r.status == "done" {
+            let net_rev = (r.total_cents - r.refund_amount_cents) as i64;
+            let fee = if r.total_qty > 5 { 0 } else { (r.total_qty * 500) as i64 };
+            done_count += 1;
+            total_rev += net_rev;
+            total_fee += fee;
+            entry.done_count += 1;
+            entry.revenue += net_rev;
+            entry.fee += fee;
+            if r.profit_mode == "DAILY_PURCHASE" {
+                dp_rev += net_rev;
+                entry.dp_orders += 1;
+            } else {
+                cogs_rev += net_rev;
+                cogs_hpp += r.hpp_cents as i64;
+                entry.cogs_orders += 1;
+                entry.cogs_hpp += r.hpp_cents as i64;
+            }
+        } else {
+            cancel_count += 1;
+            entry.cancel_count += 1;
+        }
+    }
+
+    let mut total_dp_cost: i64 = 0;
+    for d in &dp_rows {
+        total_dp_cost += d.total_cost_cents as i64;
+        day_map.entry(d.purchase_date).or_default().dp_cost += d.total_cost_cents as i64;
+    }
+
+    let now_wib_str = (Utc::now() + Duration::hours(7)).format("%d/%m/%Y %H:%M WIB").to_string();
+    let period_desc = match (date_from, date_to) {
+        (Some(f), Some(t)) => format!("{} s/d {}", f.format("%d/%m/%Y"), t.format("%d/%m/%Y")),
+        (Some(f), None) => format!("Sejak {}", f.format("%d/%m/%Y")),
+        (None, Some(t)) => format!("Sampai {}", t.format("%d/%m/%Y")),
+        (None, None) => "Semua Waktu".to_string(),
+    };
+
+    // ---------------- SHEET 1: Ringkasan Keuangan ----------------
+    {
+        let ws = wb.add_worksheet();
+        let _ = ws.set_name("Ringkasan Keuangan");
+        let _ = ws.set_column_width(0, 38.0);
+        let _ = ws.set_column_width(1, 24.0);
+        let _ = ws.set_column_width(2, 42.0);
+
+        let _ = ws.write_with_format(0, 0, &format!("LAPORAN KEUANGAN — {}", store_name.to_uppercase()), &title_fmt);
+        let _ = ws.write_with_format(1, 0, &format!("Periode: {period_desc}"), &subtitle_fmt);
+        let _ = ws.write_with_format(2, 0, &format!("Diekspor: {now_wib_str} | Mode Toko Saat Ini: {}", if profit_mode == "DAILY_PURCHASE" { "Belanja Harian" } else { "HPP per Produk" }), &subtitle_fmt);
+
+        let _ = ws.write_with_format(4, 0, "Komponen Laporan", &header_fmt);
+        let _ = ws.write_with_format(4, 1, "Nilai", &header_fmt);
+        let _ = ws.write_with_format(4, 2, "Keterangan", &header_fmt);
+
+        let rev_note = format!("Mode HPP: Rp{cogs_rev} | Mode Belanja Harian: Rp{dp_rev}");
+        let summary_rows: Vec<(&str, f64, bool, &str)> = vec![
+            ("Transaksi Selesai", done_count as f64, false, "Jumlah pesanan berstatus selesai"),
+            ("Transaksi Dibatalkan", cancel_count as f64, false, "Tidak masuk perhitungan omzet"),
+            ("Total Omzet Penjualan (Rp)", total_rev as f64, true, rev_note.as_str()),
+            ("Total Modal HPP Item Terjual (Rp)", cogs_hpp as f64, true, "Khusus transaksi dengan snapshot mode HPP (COGS)"),
+            ("Total Belanja Modal Harian (Rp)", total_dp_cost as f64, true, "Dari sesi input stok pada mode Belanja Harian"),
+            ("Total Modal Keseluruhan (Rp)", (cogs_hpp + total_dp_cost) as f64, true, "Gabungan HPP + Belanja Modal Harian"),
+        ];
+
+        for (idx, (label, val, is_rp, note)) in summary_rows.iter().enumerate() {
+            let row = (5 + idx) as u32;
+            let _ = ws.write_with_format(row, 0, *label, &label_bold_fmt);
+            if *is_rp {
+                let _ = ws.write_with_format(row, 1, *val, &rp_fmt);
+            } else {
+                let _ = ws.write_with_format(row, 1, *val, &int_fmt);
+            }
+            let _ = ws.write_with_format(row, 2, *note, &text_fmt);
+        }
+
+        // Profit row using Excel formula: =B8-B11 (Omzet row 8 - Total Modal row 11, 1-indexed)
+        let _ = ws.write_with_format(11, 0, "Laba Kotor / Profit Bersih (Rp)", &profit_fmt);
+        let _ = ws.write_formula_with_format(11, 1, "=B8-B11", &profit_fmt);
+        let _ = ws.write_with_format(11, 2, "Total Omzet dikurangi Total Modal (akurat lintas perubahan mode)", &text_fmt);
+
+        let _ = ws.write_with_format(12, 0, "Biaya Layanan Platform (Rp)", &label_bold_fmt);
+        let _ = ws.write_with_format(12, 1, if is_trial { 0.0 } else { total_fee as f64 }, &rp_bold_fmt);
+        let _ = ws.write_with_format(
+            12,
+            2,
+            if is_trial {
+                format!("Masa Uji Coba Gratis (Simulasi: Rp{total_fee} — Rp500/qty, gratis >5 qty)")
+            } else {
+                "Rp500/qty untuk order selesai dengan total qty <= 5 (gratis jika > 5 qty)".to_string()
+            },
+            &text_fmt,
+        );
+    }
+
+    // ---------------- SHEET 2: Rekap Harian ----------------
+    {
+        let ws = wb.add_worksheet();
+        let _ = ws.set_name("Rekap Harian");
+        let widths = [14.0, 20.0, 12.0, 12.0, 18.0, 18.0, 20.0, 18.0, 16.0];
+        for (c, w) in widths.iter().enumerate() {
+            let _ = ws.set_column_width(c as u16, *w);
+        }
+        let headers = [
+            "Tanggal",
+            "Mode Laba",
+            "Selesai",
+            "Batal",
+            "Omzet (Rp)",
+            "Modal HPP (Rp)",
+            "Belanja Harian (Rp)",
+            "Laba Kotor (Rp)",
+            "Biaya Layanan (Rp)",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            let _ = ws.write_with_format(0, c as u16, *h, &header_fmt);
+        }
+
+        let mut r_idx: u32 = 1;
+        for (dt, agg) in day_map.iter().rev() {
+            let mode_lbl = if agg.cogs_orders > 0 && (agg.dp_orders > 0 || agg.dp_cost > 0) {
+                "Campuran (HPP & Harian)"
+            } else if agg.dp_orders > 0 || agg.dp_cost > 0 {
+                "Belanja Harian"
+            } else {
+                "HPP (COGS)"
+            };
+            let excel_row = r_idx + 1;
+            let _ = ws.write_with_format(r_idx, 0, &dt.format("%Y-%m-%d").to_string(), &center_fmt);
+            let _ = ws.write_with_format(r_idx, 1, mode_lbl, &text_fmt);
+            let _ = ws.write_with_format(r_idx, 2, agg.done_count as f64, &int_fmt);
+            let _ = ws.write_with_format(r_idx, 3, agg.cancel_count as f64, &int_fmt);
+            let _ = ws.write_with_format(r_idx, 4, agg.revenue as f64, &rp_fmt);
+            let _ = ws.write_with_format(r_idx, 5, agg.cogs_hpp as f64, &rp_fmt);
+            let _ = ws.write_with_format(r_idx, 6, agg.dp_cost as f64, &rp_fmt);
+            let _ = ws.write_formula_with_format(r_idx, 7, format!("=E{excel_row}-F{excel_row}-G{excel_row}").as_str(), &rp_bold_fmt);
+            let _ = ws.write_with_format(r_idx, 8, agg.fee as f64, &rp_fmt);
+            r_idx += 1;
+        }
+
+        if r_idx > 1 {
+            let last_data_row = r_idx;
+            let _ = ws.write_with_format(r_idx, 0, "TOTAL", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 1, "", &total_label_fmt);
+            for (c, col_char) in [(2u16, 'C'), (3, 'D')] {
+                let _ = ws.write_formula_with_format(r_idx, c, format!("=SUM({col_char}2:{col_char}{last_data_row})").as_str(), &total_label_fmt);
+            }
+            for (c, col_char) in [(4u16, 'E'), (5, 'F'), (6, 'G'), (7, 'H'), (8, 'I')] {
+                let _ = ws.write_formula_with_format(r_idx, c, format!("=SUM({col_char}2:{col_char}{last_data_row})").as_str(), &total_rp_fmt);
+            }
+        }
+    }
+
+    // ---------------- SHEET 3: Detail Transaksi ----------------
+    {
+        let ws = wb.add_worksheet();
+        let _ = ws.set_name("Detail Transaksi");
+        let widths = [6.0, 10.0, 14.0, 18.0, 12.0, 20.0, 20.0, 38.0, 12.0, 16.0, 15.0, 15.0, 18.0, 15.0, 14.0, 24.0];
+        for (c, w) in widths.iter().enumerate() {
+            let _ = ws.set_column_width(c as u16, *w);
+        }
+        let headers = [
+            "No",
+            "Antrean",
+            "Kode Ref",
+            "Waktu (WIB)",
+            "Sumber",
+            "Nama Pemesan",
+            "Pengambilan / Meja",
+            "Item Pesanan",
+            "Metode",
+            "Mode Laba",
+            "Omzet (Rp)",
+            "Modal HPP (Rp)",
+            "Profit Order (Rp)",
+            "Biaya Layanan (Rp)",
+            "Status",
+            "Catatan / Alasan Batal",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            let _ = ws.write_with_format(0, c as u16, *h, &header_fmt);
+        }
+
+        let mut r_idx: u32 = 1;
+        for (idx, r) in order_rows.iter().enumerate() {
+            let is_done = r.status == "done";
+            let is_dp = r.profit_mode == "DAILY_PURCHASE";
+            let loc = match r.fulfillment.as_str() {
+                "delivery" if !r.table_id.is_empty() => format!("Antar ke Meja ({})", r.table_id),
+                "delivery" => "Antar ke Meja".to_string(),
+                "pickup" => "Pick Up".to_string(),
+                _ => "Bungkus".to_string(),
+            };
+            let items_str = items_map.get(&r.id).map(|v| v.join("; ")).unwrap_or_default();
+            let net_rev = if is_done { (r.total_cents - r.refund_amount_cents) as f64 } else { 0.0 };
+            let fee = if is_done && r.total_qty <= 5 { (r.total_qty * 500) as f64 } else { 0.0 };
+            let status_txt = match r.status.as_str() {
+                "done" => "Selesai",
+                "cancelled" => "Dibatalkan",
+                "cooking" => "Dimasak",
+                _ => "Menunggu",
+            };
+            let note_txt = if r.status == "cancelled" {
+                r.cancel_reason.as_deref().unwrap_or("Dibatalkan")
+            } else {
+                r.note.as_str()
+            };
+
+            let _ = ws.write_with_format(r_idx, 0, (idx + 1) as f64, &int_fmt);
+            let _ = ws.write_with_format(r_idx, 1, &format!("#{:02}", r.queue_number), &center_fmt);
+            let _ = ws.write_with_format(r_idx, 2, &r.ref_code, &text_fmt);
+            let _ = ws.write_with_format(r_idx, 3, &r.created_wib.format("%d/%m/%Y %H:%M").to_string(), &center_fmt);
+            let _ = ws.write_with_format(r_idx, 4, if r.source == "qr" { "Online QR" } else { "Kasir POS" }, &center_fmt);
+            let _ = ws.write_with_format(r_idx, 5, &r.customer_name, &text_fmt);
+            let _ = ws.write_with_format(r_idx, 6, &loc, &text_fmt);
+            let _ = ws.write_with_format(r_idx, 7, &items_str, &wrap_fmt);
+            let _ = ws.write_with_format(r_idx, 8, if r.pay_method == "cash" { "Tunai" } else { "QRIS" }, &center_fmt);
+            let _ = ws.write_with_format(r_idx, 9, if is_dp { "Belanja Harian" } else { "HPP (COGS)" }, &center_fmt);
+            let _ = ws.write_with_format(r_idx, 10, net_rev, &rp_fmt);
+            if !is_done {
+                let _ = ws.write_with_format(r_idx, 11, 0.0, &rp_fmt);
+                let _ = ws.write_with_format(r_idx, 12, 0.0, &rp_fmt);
+            } else if is_dp {
+                let _ = ws.write_with_format(r_idx, 11, "-", &center_fmt);
+                let _ = ws.write_with_format(r_idx, 12, "Ikut Rekap Harian", &center_fmt);
+            } else {
+                let _ = ws.write_with_format(r_idx, 11, r.hpp_cents as f64, &rp_fmt);
+                let excel_row = r_idx + 1;
+                let _ = ws.write_formula_with_format(r_idx, 12, format!("=K{excel_row}-L{excel_row}").as_str(), &rp_fmt);
+            }
+            let _ = ws.write_with_format(r_idx, 13, fee, &rp_fmt);
+            let _ = ws.write_with_format(r_idx, 14, status_txt, &center_fmt);
+            let _ = ws.write_with_format(r_idx, 15, note_txt, &wrap_fmt);
+            r_idx += 1;
+        }
+
+        if r_idx > 1 {
+            let last_data_row = r_idx;
+            let _ = ws.write_with_format(r_idx, 0, "TOTAL", &total_label_fmt);
+            for c in 1..10 {
+                let _ = ws.write_with_format(r_idx, c, "", &total_label_fmt);
+            }
+            let _ = ws.write_formula_with_format(r_idx, 10, format!("=SUM(K2:K{last_data_row})").as_str(), &total_rp_fmt);
+            let _ = ws.write_with_format(r_idx, 11, "", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 12, "", &total_label_fmt);
+            let _ = ws.write_formula_with_format(r_idx, 13, format!("=SUM(N2:N{last_data_row})").as_str(), &total_rp_fmt);
+            let _ = ws.write_with_format(r_idx, 14, "", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 15, "", &total_label_fmt);
+        }
+    }
+
+    // ---------------- SHEET 4: Log Belanja Harian ----------------
+    {
+        let ws = wb.add_worksheet();
+        let _ = ws.set_name("Log Belanja Harian");
+        let widths = [6.0, 18.0, 20.0, 22.0, 36.0, 16.0];
+        for (c, w) in widths.iter().enumerate() {
+            let _ = ws.set_column_width(c as u16, *w);
+        }
+        let headers = [
+            "No",
+            "Tanggal Pembukuan",
+            "Waktu Input (WIB)",
+            "Total Biaya Belanja (Rp)",
+            "Catatan",
+            "Diinput Oleh",
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            let _ = ws.write_with_format(0, c as u16, *h, &header_fmt);
+        }
+        let mut r_idx: u32 = 1;
+        for (idx, d) in dp_rows.iter().enumerate() {
+            let _ = ws.write_with_format(r_idx, 0, (idx + 1) as f64, &int_fmt);
+            let _ = ws.write_with_format(r_idx, 1, &d.purchase_date.format("%Y-%m-%d").to_string(), &center_fmt);
+            let _ = ws.write_with_format(r_idx, 2, &d.created_wib.format("%d/%m/%Y %H:%M").to_string(), &center_fmt);
+            let _ = ws.write_with_format(r_idx, 3, d.total_cost_cents as f64, &rp_fmt);
+            let _ = ws.write_with_format(r_idx, 4, if d.notes.is_empty() { "-" } else { d.notes.as_str() }, &wrap_fmt);
+            let _ = ws.write_with_format(r_idx, 5, d.username.as_deref().unwrap_or("Staff"), &center_fmt);
+            r_idx += 1;
+        }
+        if r_idx > 1 {
+            let last_data_row = r_idx;
+            let _ = ws.write_with_format(r_idx, 0, "TOTAL", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 1, "", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 2, "", &total_label_fmt);
+            let _ = ws.write_formula_with_format(r_idx, 3, format!("=SUM(D2:D{last_data_row})").as_str(), &total_rp_fmt);
+            let _ = ws.write_with_format(r_idx, 4, "", &total_label_fmt);
+            let _ = ws.write_with_format(r_idx, 5, "", &total_label_fmt);
+        }
+    }
+
+    let bytes = wb
+        .save_to_buffer()
+        .map_err(|e| AppError::Internal(format!("Gagal membuat file Excel: {e}")))?;
+
+    let today_str = (Utc::now() + Duration::hours(7)).format("%Y-%m-%d").to_string();
+    Ok(HttpResponse::Ok()
+        .content_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        .insert_header((
+            "Content-Disposition",
+            format!("attachment; filename=\"laporan-keuangan-dadar-mercon-{today_str}.xlsx\""),
+        ))
+        .body(bytes))
 }
 
 #[derive(Deserialize)]
@@ -997,6 +1666,7 @@ pub struct AdminMenuItemDto {
     pub stock: Option<i32>,
     pub track_daily_stock: bool,
     pub sold_out_auto: bool,
+    pub is_archived: bool,
     pub sort_order: i32,
     pub has_addons: bool,
     pub eligible_addon_ids: Vec<Uuid>,
@@ -1050,6 +1720,7 @@ pub async fn list_admin_menu(
         stock: Option<i32>,
         track_daily_stock: bool,
         sold_out_auto: bool,
+        is_archived: bool,
         sort_order: i32,
     }
 
@@ -1059,10 +1730,9 @@ pub async fn list_admin_menu(
                COALESCE((SELECT pc.hpp_cents FROM product_costs pc WHERE pc.menu_item_id = m.id ORDER BY pc.effective_from DESC LIMIT 1), 0) AS hpp_cents,
                c.id AS cat_id, c.slug AS cat_slug, c.label AS cat_label,
                m.image_object_key, m.image_url_cache, COALESCE(m.image_position, '50% 50%') AS image_position,
-               m.is_spicy, m.tag, m.available, m.stock, m.track_daily_stock, m.sold_out_auto, m.sort_order
+               m.is_spicy, m.tag, m.available, m.stock, m.track_daily_stock, m.sold_out_auto, m.is_archived, m.sort_order
         FROM menu_items m
         JOIN categories c ON c.id = m.category_id
-        WHERE m.is_archived = FALSE
         ORDER BY c.sort_order, m.sort_order, m.name
         "#,
     )
@@ -1089,7 +1759,7 @@ pub async fn list_admin_menu(
         elig_map.entry(mid).or_default().push(aid);
     }
 
-    let items: Vec<AdminMenuItemDto> = rows
+    let (items, archived_items): (Vec<AdminMenuItemDto>, Vec<AdminMenuItemDto>) = rows
         .into_iter()
         .map(|r| {
             let image_url = r
@@ -1119,13 +1789,14 @@ pub async fn list_admin_menu(
                 stock: r.stock,
                 track_daily_stock: r.track_daily_stock,
                 sold_out_auto: r.sold_out_auto,
+                is_archived: r.is_archived,
                 sort_order: r.sort_order,
                 has_addons,
                 eligible_addon_ids: eligible,
                 ingredients: ing_map.remove(&r.id).unwrap_or_default(),
             }
         })
-        .collect();
+        .partition(|item| !item.is_archived);
 
     #[derive(sqlx::FromRow)]
     struct AdminAddonRow {
@@ -1179,6 +1850,7 @@ pub async fn list_admin_menu(
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "items": items,
+        "archived_items": archived_items,
         "addons": addons,
     })))
 }
@@ -1554,8 +2226,88 @@ pub async fn update_menu_item(
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct DeleteMenuQuery {
+    #[serde(default)]
+    pub permanent: bool,
+}
+
 #[delete("/admin/menu/{id}")]
 pub async fn delete_menu_item(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+    query: web::Query<DeleteMenuQuery>,
+) -> Result<HttpResponse, AppError> {
+    user.require_owner()?;
+    let id = path.into_inner();
+
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT slug, image_object_key FROM menu_items WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool.get_ref())
+    .await?;
+    let Some((slug, image_object_key)) = row else {
+        return Err(AppError::NotFound("Menu tidak ditemukan".into()));
+    };
+
+    if query.permanent {
+        let has_orders: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM order_lines ol
+                JOIN orders o ON o.id = ol.order_id
+                WHERE (ol.variant_key = $1 OR ol.variant_key LIKE $2)
+                  AND o.status IN ('waiting', 'cooking')
+            )",
+        )
+        .bind(&slug)
+        .bind(format!("{slug}+%"))
+        .fetch_one(pool.get_ref())
+        .await?;
+
+        if has_orders {
+            return Err(AppError::Conflict(
+                "Menu masih digunakan pada pesanan aktif (menunggu/dimasak), sehingga tidak dapat dihapus permanen. Arsipkan terlebih dahulu.".into(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM menu_items WHERE id = $1")
+            .bind(id)
+            .execute(pool.get_ref())
+            .await?;
+
+        if let Some(key) = image_object_key.as_deref().filter(|k| !k.is_empty()) {
+            if let Err(e) = r2.delete_object(key).await {
+                tracing::warn!("Failed to delete menu image '{key}' from R2: {e}");
+            }
+        }
+
+        hub.publish("stock.updated", serde_json::json!({})).await;
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "ok": true,
+            "soft_deleted": false,
+            "permanent": true,
+        })));
+    }
+
+    sqlx::query("UPDATE menu_items SET available = FALSE, is_archived = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(pool.get_ref())
+        .await?;
+
+    hub.publish("stock.updated", serde_json::json!({})).await;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "soft_deleted": true,
+        "permanent": false,
+    })))
+}
+
+#[post("/admin/menu/{id}/restore")]
+pub async fn restore_menu_item(
     user: AuthUser,
     pool: web::Data<PgPool>,
     hub: web::Data<RealtimeHub>,
@@ -1564,48 +2316,36 @@ pub async fn delete_menu_item(
     user.require_owner()?;
     let id = path.into_inner();
 
-    let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM menu_items WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool.get_ref())
-        .await?;
-    let Some(slug) = slug else {
+    let row: Option<(bool, Option<i32>)> = sqlx::query_as(
+        "SELECT track_daily_stock, stock FROM menu_items WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool.get_ref())
+    .await?;
+    let Some((track_daily_stock, stock)) = row else {
         return Err(AppError::NotFound("Menu tidak ditemukan".into()));
     };
 
-    let has_orders: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM order_lines ol
-            JOIN orders o ON o.id = ol.order_id
-            WHERE (ol.variant_key = $1 OR ol.variant_key LIKE $2)
-              AND o.status IN ('waiting', 'cooking')
-        )",
+    let (available, sold_out_auto) = if track_daily_stock && stock.unwrap_or(0) <= 0 {
+        (false, true)
+    } else {
+        (true, false)
+    };
+
+    sqlx::query(
+        "UPDATE menu_items SET is_archived = FALSE, available = $2, sold_out_auto = $3 WHERE id = $1",
     )
-    .bind(&slug)
-    .bind(format!("{slug}+%"))
-    .fetch_one(pool.get_ref())
+    .bind(id)
+    .bind(available)
+    .bind(sold_out_auto)
+    .execute(pool.get_ref())
     .await?;
-
-    if has_orders {
-        sqlx::query("UPDATE menu_items SET available = FALSE, is_archived = TRUE WHERE id = $1")
-            .bind(id)
-            .execute(pool.get_ref())
-            .await?;
-        hub.publish("stock.updated", serde_json::json!({})).await;
-        return Ok(HttpResponse::Ok().json(serde_json::json!({
-            "ok": true,
-            "soft_deleted": true,
-        })));
-    }
-
-    sqlx::query("DELETE FROM menu_items WHERE id = $1")
-        .bind(id)
-        .execute(pool.get_ref())
-        .await?;
 
     hub.publish("stock.updated", serde_json::json!({})).await;
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "ok": true,
-        "soft_deleted": false,
+        "id": id,
+        "available": available,
     })))
 }
 
@@ -1963,6 +2703,9 @@ pub struct StockEntryReq {
 #[derive(Deserialize)]
 pub struct BulkUpdateStockReq {
     pub entries: Vec<StockEntryReq>,
+    pub purchase_date: Option<String>,
+    pub purchase_cost_cents: Option<i32>,
+    pub purchase_notes: Option<String>,
 }
 
 #[patch("/admin/stock")]
@@ -1984,33 +2727,198 @@ pub async fn update_daily_stock(
     }
 
     let mut tx = pool.begin().await?;
-    for entry in &body.entries {
-        let sql = if entry.kind == "menu" {
-            "UPDATE menu_items
-             SET stock = $2,
-                 track_daily_stock = TRUE,
-                 available = CASE WHEN $2 <= 0 THEN FALSE WHEN sold_out_auto THEN TRUE ELSE available END,
-                 sold_out_auto = CASE WHEN $2 <= 0 THEN TRUE ELSE FALSE END
-             WHERE id = $1"
-        } else {
-            "UPDATE addons
-             SET stock = $2,
-                 track_daily_stock = TRUE,
-                 available = CASE WHEN $2 <= 0 THEN FALSE WHEN sold_out_auto THEN TRUE ELSE available END,
-                 sold_out_auto = CASE WHEN $2 <= 0 THEN TRUE ELSE FALSE END
-             WHERE id = $1 AND shared_stock_role IS NULL"
-        };
+    let profit_mode: String = sqlx::query_scalar("SELECT profit_mode FROM store_config LIMIT 1")
+        .fetch_one(&mut *tx)
+        .await?;
 
-        sqlx::query(sql)
+    let mut snapshot_items: Vec<serde_json::Value> = Vec::with_capacity(body.entries.len());
+
+    for entry in &body.entries {
+        let name: Option<String> = if entry.kind == "menu" {
+            sqlx::query_scalar(
+                "UPDATE menu_items
+                 SET stock = $2,
+                     track_daily_stock = TRUE,
+                     available = CASE WHEN $2 <= 0 THEN FALSE WHEN sold_out_auto THEN TRUE ELSE available END,
+                     sold_out_auto = CASE WHEN $2 <= 0 THEN TRUE ELSE FALSE END
+                 WHERE id = $1
+                 RETURNING name",
+            )
             .bind(entry.id)
             .bind(entry.stock)
-            .execute(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "UPDATE addons
+                 SET stock = $2,
+                     track_daily_stock = TRUE,
+                     available = CASE WHEN $2 <= 0 THEN FALSE WHEN sold_out_auto THEN TRUE ELSE available END,
+                     sold_out_auto = CASE WHEN $2 <= 0 THEN TRUE ELSE FALSE END
+                 WHERE id = $1 AND shared_stock_role IS NULL
+                 RETURNING name",
+            )
+            .bind(entry.id)
+            .bind(entry.stock)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+
+        if let Some(n) = name {
+            snapshot_items.push(serde_json::json!({
+                "kind": entry.kind,
+                "id": entry.id,
+                "name": n,
+                "stock": entry.stock,
+            }));
+        }
+    }
+
+    if profit_mode == "DAILY_PURCHASE" {
+        let p_cost = body.purchase_cost_cents.ok_or_else(|| {
+            AppError::BadRequest("Total biaya modal belanja wajib diisi pada mode Belanja Harian.".into())
+        })?;
+        if p_cost < 0 {
+            return Err(AppError::BadRequest("Total biaya modal belanja minimal Rp0.".into()));
+        }
+        let today_wib = (Utc::now() + Duration::hours(7)).date_naive();
+        let p_date = match body.purchase_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| AppError::BadRequest("Format tanggal pembukuan harus YYYY-MM-DD.".into()))?,
+            None => today_wib,
+        };
+        let p_notes = body.purchase_notes.as_deref().map(str::trim).unwrap_or("");
+        let snapshot_json = serde_json::Value::Array(snapshot_items);
+
+        sqlx::query(
+            r#"
+            INSERT INTO daily_purchase_logs (purchase_date, total_cost_cents, notes, stock_snapshot, created_by)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(p_date)
+        .bind(p_cost)
+        .bind(p_notes)
+        .bind(snapshot_json)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     }
 
     tx.commit().await?;
     hub.publish("stock.updated", serde_json::json!({})).await;
 
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct DailyPurchasesQuery {
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[get("/admin/daily-purchases")]
+pub async fn list_daily_purchases(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    query: web::Query<DailyPurchasesQuery>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+
+    let date_from = query
+        .date_from
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
+        .transpose()
+        .map_err(|_| AppError::BadRequest("Format date_from harus YYYY-MM-DD".into()))?;
+    let date_to = query
+        .date_to
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
+        .transpose()
+        .map_err(|_| AppError::BadRequest("Format date_to harus YYYY-MM-DD".into()))?;
+    let limit = query.limit.unwrap_or(30).clamp(1, 200);
+
+    let mut qb = QueryBuilder::new(
+        r#"
+        SELECT d.id, d.purchase_date, d.total_cost_cents, d.notes, d.stock_snapshot,
+               d.created_at, u.username
+        FROM daily_purchase_logs d
+        LEFT JOIN users u ON u.id = d.created_by
+        WHERE 1=1
+        "#,
+    );
+    if let Some(df) = date_from {
+        qb.push(" AND d.purchase_date >= ");
+        qb.push_bind(df);
+    }
+    if let Some(dt) = date_to {
+        qb.push(" AND d.purchase_date <= ");
+        qb.push_bind(dt);
+    }
+    qb.push(" ORDER BY d.purchase_date DESC, d.created_at DESC LIMIT ");
+    qb.push_bind(limit);
+
+    #[derive(sqlx::FromRow)]
+    struct DpRow {
+        id: Uuid,
+        purchase_date: NaiveDate,
+        total_cost_cents: i32,
+        notes: String,
+        stock_snapshot: serde_json::Value,
+        created_at: chrono::DateTime<Utc>,
+        username: Option<String>,
+    }
+
+    let rows: Vec<DpRow> = qb.build_query_as().fetch_all(pool.get_ref()).await?;
+    let today_wib = (Utc::now() + Duration::hours(7)).date_naive();
+    let today_total_cents: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(total_cost_cents), 0)::bigint FROM daily_purchase_logs WHERE purchase_date = $1",
+    )
+    .bind(today_wib)
+    .fetch_one(pool.get_ref())
+    .await?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "purchase_date": r.purchase_date.format("%Y-%m-%d").to_string(),
+                "total_cost_cents": r.total_cost_cents,
+                "notes": r.notes,
+                "stock_snapshot": r.stock_snapshot,
+                "created_at": r.created_at.timestamp_millis(),
+                "created_by_username": r.username,
+            })
+        })
+        .collect();
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "items": items,
+        "today_total_cents": today_total_cents,
+        "today_date": today_wib.format("%Y-%m-%d").to_string(),
+    })))
+}
+
+#[delete("/admin/daily-purchases/{id}")]
+pub async fn delete_daily_purchase(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    path: web::Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    user.require_owner()?;
+    let id = path.into_inner();
+    let res = sqlx::query("DELETE FROM daily_purchase_logs WHERE id = $1")
+        .bind(id)
+        .execute(pool.get_ref())
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Catatan belanja harian tidak ditemukan".into()));
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
 }
 
@@ -2715,6 +3623,10 @@ pub async fn get_admin_analytics(
     let today = now_wib.date_naive();
     let current_hour = now_wib.hour() as i32;
 
+    let active_profit_mode: String = sqlx::query_scalar("SELECT profit_mode FROM store_config LIMIT 1")
+        .fetch_one(pool.get_ref())
+        .await?;
+
     let (start_date, prev_start, prev_end, is_today) = match query.period.as_str() {
         "7d" => (
             today - Duration::days(6),
@@ -2739,17 +3651,19 @@ pub async fn get_admin_analytics(
         ),
     };
 
-    let (rev, hpp, refund_sum, paid_tx_count, completed, pos_cnt, qr_cnt): (i64, i64, i64, i64, i64, i64, i64) =
+    let (rev_gross, cogs_hpp, refund_sum, paid_tx_count, completed, pos_cnt, qr_cnt, cogs_cnt, dp_cnt): (i64, i64, i64, i64, i64, i64, i64, i64, i64) =
         sqlx::query_as(
             r#"
             SELECT
                 COALESCE(SUM(o.total_cents) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
-                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
+                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done'))::bigint,
                 COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status = 'done')::bigint,
                 COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status = 'done' AND o.source = 'pos')::bigint,
-                COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status = 'done' AND o.source = 'qr')::bigint
+                COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status = 'done' AND o.source = 'qr')::bigint,
+                COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS')::bigint,
+                COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'DAILY_PURCHASE')::bigint
             FROM orders o
             LEFT JOIN LATERAL (
                 SELECT COALESCE(SUM(ol.hpp_cents * ol.qty), 0) AS hpp
@@ -2763,18 +3677,28 @@ pub async fn get_admin_analytics(
         .fetch_one(pool.get_ref())
         .await?;
 
-    let profit = rev - hpp - refund_sum;
+    let dp_cost: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(total_cost_cents), 0)::bigint FROM daily_purchase_logs WHERE purchase_date BETWEEN $1 AND $2",
+    )
+    .bind(start_date)
+    .bind(today)
+    .fetch_one(pool.get_ref())
+    .await?;
+
+    let rev = rev_gross - refund_sum;
+    let total_cost = cogs_hpp + dp_cost;
+    let profit = rev - total_cost;
     let margin_pct = if rev > 0 {
         ((profit as f64 / rev as f64) * 100.0).round() as i64
     } else {
         0
     };
 
-    let (prev_rev, prev_hpp, prev_refund): (i64, i64, i64) = sqlx::query_as(
+    let (prev_rev_gross, prev_cogs_hpp, prev_refund): (i64, i64, i64) = sqlx::query_as(
         r#"
         SELECT
             COALESCE(SUM(o.total_cents), 0)::bigint,
-            COALESCE(SUM(line_hpp.hpp), 0)::bigint,
+            COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.profit_mode = 'COGS'), 0)::bigint,
             COALESCE(SUM(o.refund_amount_cents), 0)::bigint
         FROM orders o
         LEFT JOIN LATERAL (
@@ -2792,7 +3716,16 @@ pub async fn get_admin_analytics(
     .fetch_one(pool.get_ref())
     .await?;
 
-    let prev_profit = prev_rev - prev_hpp - prev_refund;
+    let prev_dp_cost: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(total_cost_cents), 0)::bigint FROM daily_purchase_logs WHERE purchase_date BETWEEN $1 AND $2",
+    )
+    .bind(prev_start)
+    .bind(prev_end)
+    .fetch_one(pool.get_ref())
+    .await?;
+
+    let prev_rev = prev_rev_gross - prev_refund;
+    let prev_profit = prev_rev - prev_cogs_hpp - prev_dp_cost;
 
     let pending_verify_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM orders WHERE status = 'waiting' AND payment_status = 'claimed'",
@@ -2806,7 +3739,7 @@ pub async fn get_admin_analytics(
             SELECT
                 LEAST(23, GREATEST(7, EXTRACT(HOUR FROM (o.created_at AT TIME ZONE 'Asia/Jakarta'))::int)) AS hr,
                 COALESCE(SUM(o.total_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
-                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
+                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.status = 'done')::bigint,
                 COUNT(*) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done')::bigint
@@ -2846,6 +3779,8 @@ pub async fn get_admin_analytics(
             end_hour
         };
 
+        let is_daily_purchase_today = (active_profit_mode == "DAILY_PURCHASE" || dp_cnt > 0 || dp_cost > 0) && cogs_cnt == 0;
+
         (7..=end_hour)
             .map(|hr| {
                 let (r, h, rf, ord_c, tx_c) = map.get(&hr).copied().unwrap_or((0, 0, 0, 0, 0));
@@ -2857,7 +3792,11 @@ pub async fn get_admin_analytics(
                     full_label: format!("Pukul {lbl}"),
                     revenue_cents: if future { None } else { Some(r - rf) },
                     hpp_cents: h,
-                    profit_cents: if future { None } else { Some(r - h - rf) },
+                    profit_cents: if future || is_daily_purchase_today {
+                        None
+                    } else {
+                        Some(r - h - rf)
+                    },
                     orders: ord_c,
                     transactions: tx_c,
                 }
@@ -2869,7 +3808,7 @@ pub async fn get_admin_analytics(
             SELECT
                 (o.created_at AT TIME ZONE 'Asia/Jakarta')::date AS dt,
                 COALESCE(SUM(o.total_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
-                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
+                COALESCE(SUM(line_hpp.hpp) FILTER (WHERE (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.status = 'done')::bigint,
                 COUNT(*) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done')::bigint
@@ -2890,9 +3829,24 @@ pub async fn get_admin_analytics(
         .fetch_all(pool.get_ref())
         .await?;
 
+        let dp_rows = sqlx::query_as::<_, (NaiveDate, i64)>(
+            "SELECT purchase_date, COALESCE(SUM(total_cost_cents), 0)::bigint
+             FROM daily_purchase_logs
+             WHERE purchase_date BETWEEN $1 AND $2
+             GROUP BY purchase_date",
+        )
+        .bind(start_date)
+        .bind(today)
+        .fetch_all(pool.get_ref())
+        .await?;
+
         let mut map: HashMap<NaiveDate, (i64, i64, i64, i64, i64)> = HashMap::new();
         for (dt, r, h, rf, ord_c, tx_c) in rows {
             map.insert(dt, (r, h, rf, ord_c, tx_c));
+        }
+        let mut dp_map: HashMap<NaiveDate, i64> = HashMap::new();
+        for (dt, c) in dp_rows {
+            dp_map.insert(dt, c);
         }
 
         let mut out = Vec::new();
@@ -2900,6 +3854,8 @@ pub async fn get_admin_analytics(
         let is_7d = query.period == "7d";
         while cursor <= today {
             let (r, h, rf, ord_c, tx_c) = map.get(&cursor).copied().unwrap_or((0, 0, 0, 0, 0));
+            let dp_day = dp_map.get(&cursor).copied().unwrap_or(0);
+            let day_cost = h + dp_day;
             let label = if is_7d {
                 let wd = match cursor.weekday() {
                     chrono::Weekday::Mon => "Sen",
@@ -2919,8 +3875,8 @@ pub async fn get_admin_analytics(
                 label,
                 full_label: cursor.format("%d %b %Y").to_string(),
                 revenue_cents: Some(r - rf),
-                hpp_cents: h,
-                profit_cents: Some(r - h - rf),
+                hpp_cents: day_cost,
+                profit_cents: Some(r - rf - day_cost),
                 orders: ord_c,
                 transactions: tx_c,
             });
@@ -2937,7 +3893,7 @@ pub async fn get_admin_analytics(
             c.label,
             SUM(ol.qty)::bigint AS total_qty,
             SUM(ol.price_cents * ol.qty)::bigint AS total_rev,
-            SUM((ol.price_cents - ol.hpp_cents) * ol.qty)::bigint AS total_profit
+            COALESCE(SUM(CASE WHEN o.profit_mode = 'COGS' THEN (ol.price_cents - ol.hpp_cents) * ol.qty ELSE 0 END), 0)::bigint AS total_profit
         FROM order_lines ol
         JOIN orders o ON o.id = ol.order_id
         LEFT JOIN menu_items m ON m.slug = SPLIT_PART(ol.variant_key, '+', 1)
@@ -2969,8 +3925,13 @@ pub async fn get_admin_analytics(
         .collect();
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
+        "profit_mode": active_profit_mode,
         "revenue_cents": rev,
-        "hpp_cents": hpp,
+        "hpp_cents": total_cost,
+        "cogs_cost_cents": cogs_hpp,
+        "daily_purchase_cost_cents": dp_cost,
+        "cogs_orders_count": cogs_cnt,
+        "daily_purchase_orders_count": dp_cnt,
         "profit_cents": profit,
         "margin_pct": margin_pct,
         "completed_orders": completed,

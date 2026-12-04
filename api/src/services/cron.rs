@@ -312,11 +312,11 @@ pub async fn generate_billing_for_period(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
-    let (fee_per_qty, free_threshold, is_trial): (i32, i32, bool) = sqlx::query_as(
-        "SELECT fee_per_qty_cents, free_threshold_qty, is_trial FROM platform_config LIMIT 1",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_one(&mut *tx)
+        .await?;
+    let fee_per_qty: i32 = 500;
+    let free_threshold: i32 = 5;
 
     let orders = sqlx::query_as::<_, (Uuid, i64)>(
         r#"

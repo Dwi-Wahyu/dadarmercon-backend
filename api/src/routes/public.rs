@@ -57,11 +57,11 @@ pub async fn get_public_config(
     .fetch_one(pool.get_ref())
     .await?;
 
-    let (fee_per_qty, free_threshold, is_trial): (i32, i32, bool) = sqlx::query_as(
-        "SELECT fee_per_qty_cents, free_threshold_qty, is_trial FROM platform_config LIMIT 1",
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_one(pool.get_ref())
+        .await?;
+    let fee_per_qty: i32 = 500;
+    let free_threshold: i32 = 5;
 
     let hours_rows = sqlx::query_as::<_, (i32, bool, Option<NaiveTime>, Option<NaiveTime>)>(
         "SELECT day_of_week, is_closed, open_time, close_time FROM business_hours ORDER BY day_of_week",
