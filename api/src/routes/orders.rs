@@ -1292,6 +1292,7 @@ fn default_reason_label(kind: &str, reason: &str) -> &'static str {
 pub async fn create_dispute(
     pool: web::Data<PgPool>,
     hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
     path: web::Path<Uuid>,
     body: web::Json<CreateDisputeReq>,
 ) -> Result<HttpResponse, AppError> {
@@ -1332,8 +1333,8 @@ pub async fn create_dispute(
         }
     }
 
-    let order_row = sqlx::query_as::<_, (i32, String)>(
-        "SELECT total_cents, payment_status::text FROM orders WHERE id = $1",
+    let order_row = sqlx::query_as::<_, (i32, String, i32, String)>(
+        "SELECT total_cents, payment_status::text, queue_number, customer_name FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(pool.get_ref())
@@ -1405,8 +1406,37 @@ pub async fn create_dispute(
         serde_json::json!({
             "dispute_id": dispute_id,
             "order_id": order_id,
+            "type": &body.kind,
             "status": "open",
+            "amount_cents": amount_cents,
+            "queue_number": order_row.2,
+            "customer_name": &order_row.3,
         }),
+    )
+    .await;
+
+    let push_title = if body.kind == "refund" {
+        "Pengajuan Refund Baru"
+    } else {
+        "Komplain Pelanggan Baru"
+    };
+    let push_body = if body.kind == "refund" {
+        format!(
+            "Antrean #{:02} ({}) mengajukan refund Rp{}",
+            order_row.2, order_row.3, amount_cents
+        )
+    } else {
+        format!(
+            "Antrean #{:02} ({}) — {}",
+            order_row.2, order_row.3, reason_label
+        )
+    };
+    push.notify_staff(
+        pool.get_ref(),
+        push_title,
+        &push_body,
+        "/owner/disputes",
+        &format!("dispute-{dispute_id}"),
     )
     .await;
 
