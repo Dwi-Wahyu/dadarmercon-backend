@@ -54,14 +54,22 @@ impl PushService {
         if !self.is_enabled() {
             return;
         }
-        let subs = sqlx::query_as::<_, (Uuid, String, String, String)>(
-            "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id IS NOT NULL",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let svc = self.clone();
+        let pool = pool.clone();
+        let title = title.to_string();
+        let body = body.to_string();
+        let url = url.to_string();
+        let tag = tag.to_string();
+        tokio::spawn(async move {
+            let subs = sqlx::query_as::<_, (Uuid, String, String, String)>(
+                "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id IS NOT NULL",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
 
-        self.dispatch_all(pool, subs, title, body, url, tag).await;
+            svc.dispatch_all(&pool, subs, &title, &body, &url, &tag).await;
+        });
     }
 
     pub async fn notify_order(
@@ -76,15 +84,23 @@ impl PushService {
         if !self.is_enabled() {
             return;
         }
-        let subs = sqlx::query_as::<_, (Uuid, String, String, String)>(
-            "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE order_id = $1",
-        )
-        .bind(order_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let svc = self.clone();
+        let pool = pool.clone();
+        let title = title.to_string();
+        let body = body.to_string();
+        let url = url.to_string();
+        let tag = tag.to_string();
+        tokio::spawn(async move {
+            let subs = sqlx::query_as::<_, (Uuid, String, String, String)>(
+                "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE order_id = $1",
+            )
+            .bind(order_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
 
-        self.dispatch_all(pool, subs, title, body, url, tag).await;
+            svc.dispatch_all(&pool, subs, &title, &body, &url, &tag).await;
+        });
     }
 
     async fn dispatch_all(

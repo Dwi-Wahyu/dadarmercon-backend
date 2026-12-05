@@ -32,6 +32,7 @@ pub struct AdminConfigDto {
     pub qris_image_key: Option<String>,
     pub qris_image_url: Option<String>,
     pub open_mode: String,
+    pub busy_mode: bool,
     pub closed_note: String,
     pub pay_window_minutes: i32,
     pub prep_minutes: i32,
@@ -60,6 +61,7 @@ pub async fn get_config(
         qris_nmid: String,
         qris_image_key: Option<String>,
         open_mode: String,
+        busy_mode: bool,
         closed_note: String,
         pay_window_minutes: i32,
         prep_minutes: i32,
@@ -71,7 +73,7 @@ pub async fn get_config(
 
     let cfg = sqlx::query_as::<_, CfgRow>(
         "SELECT id, store_name, location, wa_number, qris_static, qris_nmid, qris_image_key,
-                open_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
+                open_mode, busy_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
                 profit_mode
          FROM store_config LIMIT 1",
     )
@@ -109,6 +111,7 @@ pub async fn get_config(
         qris_image_key: cfg.qris_image_key,
         qris_image_url,
         open_mode: cfg.open_mode,
+        busy_mode: cfg.busy_mode,
         closed_note: cfg.closed_note,
         pay_window_minutes: cfg.pay_window_minutes,
         prep_minutes: cfg.prep_minutes,
@@ -129,6 +132,7 @@ pub struct UpdateConfigReq {
     pub qris_nmid: Option<String>,
     pub qris_image_key: Option<String>,
     pub open_mode: Option<String>,
+    pub busy_mode: Option<bool>,
     pub closed_note: Option<String>,
     pub pay_window_minutes: Option<i32>,
     pub prep_minutes: Option<i32>,
@@ -242,7 +246,8 @@ pub async fn update_config(
             receipt_footer     = COALESCE($11, receipt_footer),
             sound_order        = COALESCE($12, sound_order),
             sound_proof        = COALESCE($13, sound_proof),
-            profit_mode        = COALESCE($14, profit_mode)
+            profit_mode        = COALESCE($14, profit_mode),
+            busy_mode          = COALESCE($15, busy_mode)
         WHERE id = $1
         "#,
     )
@@ -260,6 +265,7 @@ pub async fn update_config(
     .bind(body.sound_order)
     .bind(body.sound_proof)
     .bind(body.profit_mode.as_deref())
+    .bind(body.busy_mode)
     .execute(&mut *tx)
     .await?;
 
@@ -437,7 +443,10 @@ pub async fn create_pos_order(
             "order_id": order_id,
             "queue_number": queue_number,
             "ref": ref_code,
+            "customer_name": body.customer_name.trim(),
             "total_cents": total_cents,
+            "source": "pos",
+            "payment_status": "paid",
         }),
     )
     .await;
@@ -1349,6 +1358,7 @@ pub async fn update_order_status(
                 serde_json::json!({
                     "order_id": order_id,
                     "status": "cooking",
+                    "eta_at": eta_at.timestamp_millis(),
                     "updated_at": updated_at,
                 }),
             )
@@ -1478,28 +1488,30 @@ pub async fn extend_order_eta(
     }
 
     let order_id = path.into_inner();
-    let res = sqlx::query(
+    let eta_at: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE orders
          SET eta_at = COALESCE(eta_at, NOW()) + make_interval(mins => $2),
              eta_adjusted = TRUE
-         WHERE id = $1 AND status = 'cooking'",
+         WHERE id = $1 AND status = 'cooking'
+         RETURNING eta_at",
     )
     .bind(order_id)
     .bind(body.extra_minutes)
-    .execute(pool.get_ref())
+    .fetch_optional(pool.get_ref())
     .await?;
 
-    if res.rows_affected() == 0 {
+    let Some(next_eta) = eta_at else {
         return Err(AppError::BadRequest(
             "Pesanan tidak ditemukan atau tidak sedang dimasak".into(),
         ));
-    }
+    };
 
     hub.publish(
         "order.status_changed",
         serde_json::json!({
             "order_id": order_id,
             "status": "cooking",
+            "eta_at": next_eta.timestamp_millis(),
             "updated_at": Utc::now().timestamp_millis(),
         }),
     )

@@ -489,9 +489,12 @@ pub async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &st
 }
 
 async fn generate_short_ref_tx(tx: &mut Transaction<'_, Postgres>) -> Result<String, AppError> {
+    let date_part = (Utc::now() + Duration::hours(7))
+        .format("%d%m%y")
+        .to_string();
     for _ in 0..50 {
         let rand_val = (Uuid::new_v4().as_u128() % 9000) as u32 + 1000;
-        let code = format!("DM-{rand_val}");
+        let code = format!("DM-{date_part}-{rand_val}");
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders WHERE ref = $1)")
             .bind(&code)
             .fetch_one(&mut **tx)
@@ -501,7 +504,7 @@ async fn generate_short_ref_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Str
         }
     }
     let tail = Utc::now().timestamp_millis().rem_euclid(1_000_000);
-    Ok(format!("DM-{tail:06}"))
+    Ok(format!("DM-{date_part}-{tail:06}"))
 }
 
 pub async fn insert_order_tx(
@@ -948,7 +951,10 @@ pub async fn create_order(
             "order_id": order_id,
             "queue_number": queue_number,
             "ref": ref_code,
+            "customer_name": body.customer_name.trim(),
             "total_cents": total_cents,
+            "source": "qr",
+            "payment_status": "unpaid",
         }),
     )
     .await;
@@ -999,12 +1005,14 @@ pub async fn lookup_order_by_ref(
         return Err(AppError::BadRequest("Kode order wajib diisi".into()));
     }
     let prefixed = format!("DM-{q}");
+    let suffix_pat = format!("DM-%-{q}");
 
     let order_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM orders WHERE UPPER(ref) = $1 OR UPPER(ref) = $2 ORDER BY created_at DESC LIMIT 1",
+        "SELECT id FROM orders WHERE UPPER(ref) = $1 OR UPPER(ref) = $2 OR UPPER(ref) LIKE $3 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&q)
     .bind(&prefixed)
+    .bind(&suffix_pat)
     .fetch_optional(pool.get_ref())
     .await?;
 
@@ -1168,7 +1176,7 @@ pub async fn confirm_proof(
         return Err(AppError::BadRequest("object_key tidak sesuai dengan order".into()));
     }
 
-    let res = sqlx::query(
+    let updated: Option<(i32, String, String, i32)> = sqlx::query_as(
         r#"
         UPDATE orders
         SET proof_object_key = $1,
@@ -1177,19 +1185,20 @@ pub async fn confirm_proof(
             payment_status = 'claimed',
             proof_reject_reason = NULL
         WHERE id = $2 AND status != 'cancelled' AND payment_status IN ('unpaid', 'rejected')
+        RETURNING queue_number, ref, customer_name, total_cents
         "#,
     )
     .bind(&body.object_key)
     .bind(order_id)
-    .execute(pool.get_ref())
+    .fetch_optional(pool.get_ref())
     .await?;
 
-    if res.rows_affected() == 0 {
+    let Some((queue_number, ref_code, customer_name, total_cents)) = updated else {
         return Err(AppError::Unprocessable(
             "Pesanan tidak ditemukan, dibatalkan, atau bukti sudah dikirim".into(),
             "PROOF_ALREADY_SUBMITTED",
         ));
-    }
+    };
 
     let proof_at = Utc::now().timestamp_millis();
     hub.publish(
@@ -1197,6 +1206,10 @@ pub async fn confirm_proof(
         serde_json::json!({
             "order_id": order_id,
             "proof_at": proof_at,
+            "queue_number": queue_number,
+            "ref": ref_code,
+            "customer_name": customer_name,
+            "total_cents": total_cents,
         }),
     )
     .await;

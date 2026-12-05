@@ -22,6 +22,7 @@ pub struct PublicConfigDto {
     pub qris_nmid: String,
     pub qris_image_url: Option<String>,
     pub open_mode: String,
+    pub busy_mode: bool,
     pub closed_note: String,
     pub pay_window_minutes: i32,
     pub prep_minutes: i32,
@@ -44,6 +45,7 @@ pub async fn get_public_config(
         String,
         Option<String>,
         String,
+        bool,
         String,
         i32,
         i32,
@@ -51,7 +53,7 @@ pub async fn get_public_config(
     );
     let cfg = sqlx::query_as::<_, CfgRow>(
         "SELECT store_name, location, wa_number, qris_nmid, qris_image_key,
-                open_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer
+                open_mode, busy_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer
          FROM store_config LIMIT 1",
     )
     .fetch_one(pool.get_ref())
@@ -91,10 +93,11 @@ pub async fn get_public_config(
         qris_nmid: cfg.3,
         qris_image_url,
         open_mode: cfg.5,
-        closed_note: cfg.6,
-        pay_window_minutes: cfg.7,
-        prep_minutes: cfg.8,
-        receipt_footer: cfg.9,
+        busy_mode: cfg.6,
+        closed_note: cfg.7,
+        pay_window_minutes: cfg.8,
+        prep_minutes: cfg.9,
+        receipt_footer: cfg.10,
         platform_fee_per_qty_cents: fee_per_qty,
         platform_free_threshold_qty: free_threshold,
         platform_is_trial: is_trial,
