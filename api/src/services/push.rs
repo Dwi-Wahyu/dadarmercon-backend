@@ -128,24 +128,48 @@ impl PushService {
                 continue;
             };
 
-            if let Ok(resp) = client
-                .post(&endpoint)
-                .header("Authorization", auth_header)
-                .header("Content-Encoding", "aes128gcm")
-                .header("Content-Type", "application/octet-stream")
-                .header("TTL", "60")
-                .header("Urgency", "high")
-                .body(encrypted)
-                .send()
-                .await
-            {
+            if let Err(err) = async {
+                let resp = client
+                    .post(&endpoint)
+                    .header("Authorization", auth_header)
+                    .header("Content-Encoding", "aes128gcm")
+                    .header("Content-Type", "application/octet-stream")
+                    .header("TTL", "3600")
+                    .header("Urgency", "high")
+                    .body(encrypted)
+                    .send()
+                    .await
+                    .map_err(|e| format!("request error: {e}"))?;
+
                 let status = resp.status().as_u16();
                 if status == 404 || status == 410 {
                     let _ = sqlx::query("DELETE FROM push_subscriptions WHERE id = $1")
                         .bind(sub_id)
                         .execute(pool)
                         .await;
+                } else if !resp.status().is_success() {
+                    let body_text = resp.text().await.unwrap_or_default();
+                    let host = reqwest::Url::parse(&endpoint)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown".into());
+                    tracing::warn!(
+                        sub_id = %sub_id,
+                        host = %host,
+                        status,
+                        body = %body_text,
+                        "Web Push delivery returned non-success status"
+                    );
                 }
+                Ok::<(), String>(())
+            }
+            .await
+            {
+                let host = reqwest::Url::parse(&endpoint)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "unknown".into());
+                tracing::warn!(sub_id = %sub_id, host = %host, error = %err, "Web Push request failed");
             }
         }
     }
@@ -171,21 +195,27 @@ fn build_vapid_auth_header(
     let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.as_bytes());
     let signing_input = format!("{header_b64}.{claims_b64}");
 
-    let priv_bytes = URL_SAFE_NO_PAD.decode(vapid_priv_b64.trim()).ok()?;
+    let priv_bytes = URL_SAFE_NO_PAD
+        .decode(vapid_priv_b64.trim().trim_end_matches('='))
+        .ok()?;
     let signing_key = SigningKey::from_slice(&priv_bytes).ok()?;
     let sig: Signature = signing_key.sign(signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
 
     Some(format!(
         "vapid t={signing_input}.{sig_b64}, k={}",
-        vapid_pub_b64.trim()
+        vapid_pub_b64.trim().trim_end_matches('=')
     ))
 }
 
 /// Encrypts payload according to RFC 8291 (Message Encryption for Web Push, aes128gcm).
 fn encrypt_web_push_payload(p256dh_b64: &str, auth_b64: &str, payload: &[u8]) -> Option<Vec<u8>> {
-    let ua_pub_bytes = URL_SAFE_NO_PAD.decode(p256dh_b64.trim()).ok()?;
-    let auth_bytes = URL_SAFE_NO_PAD.decode(auth_b64.trim()).ok()?;
+    let ua_pub_bytes = URL_SAFE_NO_PAD
+        .decode(p256dh_b64.trim().trim_end_matches('='))
+        .ok()?;
+    let auth_bytes = URL_SAFE_NO_PAD
+        .decode(auth_b64.trim().trim_end_matches('='))
+        .ok()?;
     let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).ok()?;
 
     let mut rng = rand::thread_rng();
