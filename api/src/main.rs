@@ -49,7 +49,7 @@ async fn main() -> std::io::Result<()> {
     let r2 = services::r2::R2Service::new(&cfg);
     let push = services::push::PushService::new(&cfg);
 
-    services::cron::spawn_background_jobs(pool.clone(), r2.clone(), hub.clone());
+    services::cron::spawn_background_jobs(pool.clone(), r2.clone(), hub.clone(), push.clone());
 
     tracing::info!("DadarMercon API listening on http://{bind_addr}");
 

@@ -10,6 +10,27 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
+pub const PLATFORM_FEE_PER_QTY_CENTS: i32 = 500;
+pub const PLATFORM_FREE_THRESHOLD_QTY: i32 = 5;
+
+/// Platform fee is borne by the customer on QR self-orders (unless trial or total_qty > 5).
+/// Cashier POS orders (`source != "qr"`) are exempt from platform commission.
+pub fn calculate_platform_fee_cents(source: &str, total_qty: i32, is_trial: bool) -> i32 {
+    if source != "qr" || is_trial || total_qty <= 0 || total_qty > PLATFORM_FREE_THRESHOLD_QTY {
+        return 0;
+    }
+    total_qty * PLATFORM_FEE_PER_QTY_CENTS
+}
+
+/// Computes owner's net food revenue on an order so customer-paid platform fees never inflate or reduce owner earnings.
+pub fn owner_net_revenue_cents(total_cents: i32, platform_fee_cents: i32, refund_amount_cents: i32) -> i32 {
+    if refund_amount_cents > 0 {
+        total_cents - refund_amount_cents
+    } else {
+        total_cents - platform_fee_cents
+    }
+}
+
 #[derive(Deserialize)]
 pub struct OrderLineInput {
     pub menu_item_id: Uuid,
@@ -98,6 +119,8 @@ pub struct OrderDto {
     pub table_id: String,
     pub fulfillment: String,
     pub note: String,
+    pub subtotal_cents: i32,
+    pub platform_fee_cents: i32,
     pub total_cents: i32,
     pub status: String,
     pub payment_status: String,
@@ -176,6 +199,8 @@ pub async fn build_order_dto(
         table_id: String,
         fulfillment: String,
         note: String,
+        subtotal_cents: i32,
+        platform_fee_cents: i32,
         total_cents: i32,
         status: String,
         payment_status: String,
@@ -199,7 +224,8 @@ pub async fn build_order_dto(
 
     let row = sqlx::query_as::<_, OrderRow>(
         r#"
-        SELECT id, queue_number, ref AS ref_code, customer_name, table_id, fulfillment::text AS fulfillment, note, total_cents,
+        SELECT id, queue_number, ref AS ref_code, customer_name, table_id, fulfillment::text AS fulfillment, note,
+               subtotal_cents, platform_fee_cents, total_cents,
                status::text AS status, payment_status::text AS payment_status, pay_method::text AS pay_method, source::text AS source, profit_mode, qris_payload,
                pay_by, eta_at, proof_at, proof_object_key, proof_reject_reason,
                cancel_reason, cash_received_cents, cash_change_cents,
@@ -341,6 +367,12 @@ pub async fn build_order_dto(
         created_at: r.8.timestamp_millis(),
     });
 
+    let subtotal_cents = if row.subtotal_cents == 0 && row.total_cents > row.platform_fee_cents {
+        row.total_cents - row.platform_fee_cents
+    } else {
+        row.subtotal_cents
+    };
+
     Ok(OrderDto {
         id: row.id,
         queue_number: row.queue_number,
@@ -349,6 +381,8 @@ pub async fn build_order_dto(
         table_id: row.table_id,
         fulfillment: row.fulfillment,
         note: row.note,
+        subtotal_cents,
+        platform_fee_cents: row.platform_fee_cents,
         total_cents: row.total_cents,
         status: row.status,
         payment_status: row.payment_status,
@@ -671,7 +705,8 @@ pub async fn insert_order_tx(
     }
 
     let mut resolved = Vec::with_capacity(lines_in.len());
-    let mut total_cents: i32 = 0;
+    let mut subtotal_cents: i32 = 0;
+    let mut total_qty: i32 = 0;
     let mut usage = StockUsageSnapshot::default();
 
     for l in lines_in {
@@ -729,7 +764,8 @@ pub async fn insert_order_tx(
             format!("{}+{}", m.slug, addon_slugs.join("+"))
         };
 
-        total_cents += unit_price * l.qty;
+        total_qty += l.qty;
+        subtotal_cents += unit_price * l.qty;
         resolved.push(ResolvedLine {
             variant_key,
             name: m.name.clone(),
@@ -821,6 +857,13 @@ pub async fn insert_order_tx(
     let ref_code = generate_short_ref_tx(&mut tx).await?;
     let qris_payload: Option<String> = None;
 
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+    let platform_fee_cents = calculate_platform_fee_cents(source, total_qty, is_trial);
+    let total_cents = subtotal_cents + platform_fee_cents;
+
     let (status, payment_status, cash_change, eta_at) = if source == "pos" {
         let change = if pay_method == "cash" {
             let received = cash_received_cents.unwrap_or(total_cents);
@@ -845,14 +888,14 @@ pub async fn insert_order_tx(
         r#"
         INSERT INTO orders (
           id, queue_number, ref, customer_name, table_id, fulfillment, note,
-          total_cents, status, payment_status, pay_method, source, profit_mode,
+          subtotal_cents, platform_fee_cents, total_cents, status, payment_status, pay_method, source, profit_mode,
           qris_payload, pay_window_minutes, prep_minutes, pay_by, eta_at,
           cash_received_cents, cash_change_cents, stock_deducted, created_by
         ) VALUES (
           $1, $2, $3, $4, $5, $6::fulfillment_type, $7,
-          $8, $9::order_status, $10::payment_status, $11::pay_method, $12::order_source, $13,
-          $14, $15, $16, $17, $18,
-          $19, $20, $21, $22
+          $8, $9, $10, $11::order_status, $12::payment_status, $13::pay_method, $14::order_source, $15,
+          $16, $17, $18, $19, $20,
+          $21, $22, $23, $24
         )
         "#,
     )
@@ -863,6 +906,8 @@ pub async fn insert_order_tx(
     .bind(table_id.trim())
     .bind(fulfillment)
     .bind(note.trim())
+    .bind(subtotal_cents)
+    .bind(platform_fee_cents)
     .bind(total_cents)
     .bind(status)
     .bind(payment_status)
@@ -927,7 +972,6 @@ pub async fn insert_order_tx(
 pub async fn create_order(
     pool: web::Data<PgPool>,
     hub: web::Data<RealtimeHub>,
-    push: web::Data<PushService>,
     body: web::Json<CreateOrderReq>,
 ) -> Result<HttpResponse, AppError> {
     let (order_id, queue_number, ref_code, total_cents, qris_payload, pay_by, stock_changed) =
@@ -962,15 +1006,6 @@ pub async fn create_order(
     if stock_changed {
         hub.publish("stock.updated", serde_json::json!({})).await;
     }
-
-    push.notify_staff(
-        pool.get_ref(),
-        "Pesanan Baru Masuk",
-        &format!("Antrean #{queue_number:02} ({}) - Rp{total_cents}", body.customer_name.trim()),
-        "/owner/orders",
-        &format!("order-{order_id}"),
-    )
-    .await;
 
     Ok(HttpResponse::Created().json(serde_json::json!({
         "id": order_id,
@@ -1548,4 +1583,32 @@ pub async fn create_review(
         "rating": body.rating,
         "status": "pending",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pos_orders_are_always_exempt_from_commission() {
+        assert_eq!(calculate_platform_fee_cents("pos", 1, false), 0);
+        assert_eq!(calculate_platform_fee_cents("pos", 5, false), 0);
+        assert_eq!(calculate_platform_fee_cents("pos", 8, false), 0);
+        assert_eq!(calculate_platform_fee_cents("pos", 3, true), 0);
+    }
+
+    #[test]
+    fn qr_orders_charge_customer_up_to_free_threshold() {
+        assert_eq!(calculate_platform_fee_cents("qr", 1, false), 500);
+        assert_eq!(calculate_platform_fee_cents("qr", 5, false), 2500);
+        assert_eq!(calculate_platform_fee_cents("qr", 6, false), 0);
+        assert_eq!(calculate_platform_fee_cents("qr", 3, true), 0);
+    }
+
+    #[test]
+    fn owner_net_revenue_excludes_customer_paid_commission() {
+        assert_eq!(owner_net_revenue_cents(31_500, 1_500, 0), 30_000);
+        assert_eq!(owner_net_revenue_cents(30_000, 0, 0), 30_000);
+        assert_eq!(owner_net_revenue_cents(31_500, 1_500, 31_500), 0);
+    }
 }

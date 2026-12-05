@@ -1,4 +1,7 @@
-use crate::routes::orders::restore_order_stock_tx;
+use crate::routes::orders::{
+    calculate_platform_fee_cents, restore_order_stock_tx, PLATFORM_FREE_THRESHOLD_QTY,
+};
+use crate::services::push::PushService;
 use crate::services::r2::R2Service;
 use crate::services::redis_ws::RealtimeHub;
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
@@ -6,16 +9,22 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub fn spawn_background_jobs(pool: PgPool, r2: R2Service, hub: RealtimeHub) {
-    // Fast 30s loop: expire unpaid QRIS orders + auto-confirm 15-min refund payouts
+pub fn spawn_background_jobs(pool: PgPool, r2: R2Service, hub: RealtimeHub, push: PushService) {
+    // Fast 30s loop: expire unpaid QRIS orders, auto-refund overdue claimed orders, auto-confirm 15-min refund payouts
     let fast_pool = pool.clone();
     let fast_hub = hub.clone();
+    let fast_push = push.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
             if let Err(e) = expire_unpaid_orders(&fast_pool, &fast_hub).await {
                 tracing::error!("Expire unpaid orders job error: {e}");
+            }
+            if let Err(e) =
+                auto_refund_expired_claimed_orders(&fast_pool, &fast_hub, &fast_push).await
+            {
+                tracing::error!("Auto-refund expired claimed orders job error: {e}");
             }
             if let Err(e) = auto_confirm_refunds(&fast_pool, &fast_hub).await {
                 tracing::error!("Auto-confirm refunds job error: {e}");
@@ -98,6 +107,170 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
                     "status": "cancelled",
                     "updated_at": Utc::now().timestamp_millis(),
                 }),
+            )
+            .await;
+        }
+    }
+
+    if any_stock_restored {
+        hub.publish("stock.updated", serde_json::json!({})).await;
+    }
+
+    Ok(())
+}
+
+async fn auto_refund_expired_claimed_orders(
+    pool: &PgPool,
+    hub: &RealtimeHub,
+    push: &PushService,
+) -> Result<(), sqlx::Error> {
+    let confirm_window_minutes: i32 =
+        sqlx::query_scalar("SELECT confirm_window_minutes FROM store_config LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(10)
+            .clamp(1, 60);
+
+    let due_orders: Vec<(Uuid, i32, i32, String)> = sqlx::query_as(
+        r#"
+        SELECT id, total_cents, queue_number, customer_name
+        FROM orders
+        WHERE source = 'qr'
+          AND status = 'waiting'
+          AND canceled = FALSE
+          AND payment_status = 'claimed'
+          AND COALESCE(proof_at, created_at) <= NOW() - ($1 * INTERVAL '1 minute')
+        "#,
+    )
+    .bind(confirm_window_minutes)
+    .fetch_all(pool)
+    .await?;
+
+    if due_orders.is_empty() {
+        return Ok(());
+    }
+
+    let cancel_reason = format!(
+        "Melewati batas waktu konfirmasi pembayaran kasir ({confirm_window_minutes} menit) — otomatis masuk Refund"
+    );
+    let mut any_stock_restored = false;
+
+    for (order_id, total_cents, queue_number, customer_name) in due_orders {
+        let mut tx = pool.begin().await?;
+        let res = sqlx::query(
+            "UPDATE orders
+             SET status = 'cancelled',
+                 canceled = TRUE,
+                 cancel_reason = $2,
+                 canceled_at = NOW()
+             WHERE id = $1
+               AND status = 'waiting'
+               AND canceled = FALSE
+               AND payment_status = 'claimed'",
+        )
+        .bind(order_id)
+        .bind(&cancel_reason)
+        .execute(&mut *tx)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            continue;
+        }
+
+        if let Ok(restored) = restore_order_stock_tx(&mut tx, order_id).await {
+            if restored {
+                any_stock_restored = true;
+            }
+        }
+
+        let has_refund: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = $1 AND type = 'refund')",
+        )
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let created_dispute_id = if !has_refund {
+            let dispute_id = Uuid::new_v4();
+            sqlx::query(
+                r#"
+                INSERT INTO disputes (
+                    id, order_id, type, status, amount_cents, reason, reason_label, description, photo_keys
+                ) VALUES (
+                    $1, $2, 'refund', 'open', $3, 'confirm_timeout',
+                    'Batas waktu konfirmasi pembayaran habis', $4, '[]'::jsonb
+                )
+                "#,
+            )
+            .bind(dispute_id)
+            .bind(order_id)
+            .bind(total_cents)
+            .bind(format!(
+                "Batas waktu konfirmasi bukti transfer QRIS ({confirm_window_minutes} menit) telah habis sebelum dikonfirmasi kasir. Pesanan dibatalkan otomatis dan masuk antrean refund."
+            ))
+            .execute(&mut *tx)
+            .await?;
+            Some(dispute_id)
+        } else {
+            None
+        };
+
+        tx.commit().await?;
+
+        hub.publish(
+            "order.cancelled",
+            serde_json::json!({
+                "order_id": order_id,
+                "cancel_reason": &cancel_reason,
+            }),
+        )
+        .await;
+        hub.publish(
+            "order.status_changed",
+            serde_json::json!({
+                "order_id": order_id,
+                "status": "cancelled",
+                "updated_at": Utc::now().timestamp_millis(),
+            }),
+        )
+        .await;
+
+        if let Some(dispute_id) = created_dispute_id {
+            hub.publish(
+                "dispute.updated",
+                serde_json::json!({
+                    "dispute_id": dispute_id,
+                    "order_id": order_id,
+                    "type": "refund",
+                    "status": "open",
+                    "queue_number": queue_number,
+                    "customer_name": &customer_name,
+                    "amount_cents": total_cents,
+                }),
+            )
+            .await;
+
+            push.notify_order(
+                pool,
+                order_id,
+                "Pesanan Masuk Refund Otomatis",
+                &format!(
+                    "Antrean #{queue_number:02} melewati batas waktu konfirmasi ({confirm_window_minutes} menit) dan masuk antrean refund."
+                ),
+                &format!("/order/{order_id}"),
+                &format!("auto-refund-{order_id}"),
+            )
+            .await;
+
+            push.notify_staff(
+                pool,
+                "Refund Otomatis Baru",
+                &format!(
+                    "Antrean #{queue_number:02} ({customer_name}) melewati batas waktu konfirmasi dan masuk daftar Refund."
+                ),
+                "/owner/disputes",
+                &format!("auto-refund-staff-{dispute_id}"),
             )
             .await;
         }
@@ -315,8 +488,6 @@ pub async fn generate_billing_for_period(
     let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
         .fetch_one(&mut *tx)
         .await?;
-    let fee_per_qty: i32 = 500;
-    let free_threshold: i32 = 5;
 
     let orders = sqlx::query_as::<_, (Uuid, i64)>(
         r#"
@@ -324,6 +495,7 @@ pub async fn generate_billing_for_period(
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
         WHERE o.status = 'done'
+          AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
           AND o.billing_id IS NULL
         GROUP BY o.id
@@ -367,8 +539,8 @@ pub async fn generate_billing_for_period(
     let mut items_to_insert: Vec<(Uuid, i32, bool, i32, bool)> = Vec::with_capacity(orders.len());
     for (order_id, qty64) in &orders {
         let qty = *qty64 as i32;
-        let is_free = qty > free_threshold;
-        let fee = if is_free { 0 } else { qty * fee_per_qty };
+        let is_free = qty > PLATFORM_FREE_THRESHOLD_QTY;
+        let fee = calculate_platform_fee_cents("qr", qty, false);
         let is_reversed = !is_free && resolved_refund_order_ids.contains(order_id);
         gross_fee += fee;
         if is_reversed {

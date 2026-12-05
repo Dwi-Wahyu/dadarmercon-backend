@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::routes::orders::{
-    build_order_dto, insert_order_tx, is_store_open_tx, restore_order_stock_tx, OrderDto,
-    OrderLineInput, UploadUrlReq,
+    build_order_dto, calculate_platform_fee_cents, insert_order_tx, is_store_open_tx,
+    owner_net_revenue_cents, restore_order_stock_tx, OrderDto, OrderLineInput, UploadUrlReq,
 };
 use crate::routes::public::{BusinessHourDto, CategoryRef};
 use crate::services::auth::AuthUser;
@@ -35,6 +35,7 @@ pub struct AdminConfigDto {
     pub busy_mode: bool,
     pub closed_note: String,
     pub pay_window_minutes: i32,
+    pub confirm_window_minutes: i32,
     pub prep_minutes: i32,
     pub receipt_footer: String,
     pub sound_order: bool,
@@ -64,6 +65,7 @@ pub async fn get_config(
         busy_mode: bool,
         closed_note: String,
         pay_window_minutes: i32,
+        confirm_window_minutes: i32,
         prep_minutes: i32,
         receipt_footer: String,
         sound_order: bool,
@@ -73,7 +75,7 @@ pub async fn get_config(
 
     let cfg = sqlx::query_as::<_, CfgRow>(
         "SELECT id, store_name, location, wa_number, qris_static, qris_nmid, qris_image_key,
-                open_mode, busy_mode, closed_note, pay_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
+                open_mode, busy_mode, closed_note, pay_window_minutes, confirm_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
                 profit_mode
          FROM store_config LIMIT 1",
     )
@@ -114,6 +116,7 @@ pub async fn get_config(
         busy_mode: cfg.busy_mode,
         closed_note: cfg.closed_note,
         pay_window_minutes: cfg.pay_window_minutes,
+        confirm_window_minutes: cfg.confirm_window_minutes,
         prep_minutes: cfg.prep_minutes,
         receipt_footer: cfg.receipt_footer,
         sound_order: cfg.sound_order,
@@ -135,6 +138,7 @@ pub struct UpdateConfigReq {
     pub busy_mode: Option<bool>,
     pub closed_note: Option<String>,
     pub pay_window_minutes: Option<i32>,
+    pub confirm_window_minutes: Option<i32>,
     pub prep_minutes: Option<i32>,
     pub receipt_footer: Option<String>,
     pub sound_order: Option<bool>,
@@ -159,6 +163,7 @@ pub async fn update_config(
         || body.qris_nmid.is_some()
         || body.qris_image_key.is_some()
         || body.pay_window_minutes.is_some()
+        || body.confirm_window_minutes.is_some()
         || body.prep_minutes.is_some()
         || body.receipt_footer.is_some()
         || body.closed_note.is_some()
@@ -194,6 +199,13 @@ pub async fn update_config(
         if !(1..=60).contains(&pw) {
             return Err(AppError::BadRequest(
                 "Waktu bayar harus antara 1 sampai 60 menit".into(),
+            ));
+        }
+    }
+    if let Some(cw) = body.confirm_window_minutes {
+        if !(1..=60).contains(&cw) {
+            return Err(AppError::BadRequest(
+                "Batas waktu konfirmasi harus antara 1 sampai 60 menit".into(),
             ));
         }
     }
@@ -246,8 +258,9 @@ pub async fn update_config(
             receipt_footer     = COALESCE($11, receipt_footer),
             sound_order        = COALESCE($12, sound_order),
             sound_proof        = COALESCE($13, sound_proof),
-            profit_mode        = COALESCE($14, profit_mode),
-            busy_mode          = COALESCE($15, busy_mode)
+            profit_mode            = COALESCE($14, profit_mode),
+            busy_mode              = COALESCE($15, busy_mode),
+            confirm_window_minutes = COALESCE($16, confirm_window_minutes)
         WHERE id = $1
         "#,
     )
@@ -266,6 +279,7 @@ pub async fn update_config(
     .bind(body.sound_proof)
     .bind(body.profit_mode.as_deref())
     .bind(body.busy_mode)
+    .bind(body.confirm_window_minutes)
     .execute(&mut *tx)
     .await?;
 
@@ -626,9 +640,9 @@ pub async fn list_admin_orders(
         SELECT
             COUNT(*) FILTER (WHERE o.status = 'done')::bigint AS done_count,
             COUNT(*) FILTER (WHERE o.status = 'cancelled')::bigint AS cancelled_count,
-            COALESCE(SUM(o.total_cents - o.refund_amount_cents) FILTER (WHERE o.status = 'done'), 0)::bigint AS revenue_cents,
+            COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents - o.refund_amount_cents ELSE o.total_cents - o.platform_fee_cents END) FILTER (WHERE o.status = 'done'), 0)::bigint AS revenue_cents,
             COALESCE(SUM(ol_agg.hpp) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS'), 0)::bigint AS cogs_cost_cents,
-            COALESCE(SUM(CASE WHEN o.status = 'done' THEN (CASE WHEN ol_agg.qty > 5 THEN 0 ELSE ol_agg.qty * 500 END) ELSE 0 END), 0)::bigint AS sim_fee_cents,
+            COALESCE(SUM(CASE WHEN o.status = 'done' AND o.source = 'qr' THEN (CASE WHEN ol_agg.qty > 5 THEN 0 ELSE ol_agg.qty * 500 END) ELSE 0 END), 0)::bigint AS sim_fee_cents,
             COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS')::bigint AS cogs_orders_count,
             COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'DAILY_PURCHASE')::bigint AS daily_purchase_orders_count
         FROM orders o
@@ -688,7 +702,9 @@ pub async fn list_admin_orders(
     let mut items = Vec::with_capacity(rows.len());
     for (order_id, refund_amount_cents, eta_adjusted, hpp_cents) in rows {
         let order = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
-        let profit_cents = order.total_cents - hpp_cents - refund_amount_cents;
+        let profit_cents =
+            owner_net_revenue_cents(order.total_cents, order.platform_fee_cents, refund_amount_cents)
+                - hpp_cents;
         items.push(AdminOrderDto {
             order,
             hpp_cents,
@@ -740,7 +756,7 @@ pub async fn export_admin_orders_xlsx(
         r#"
         SELECT
             o.id, o.queue_number, o.ref, o.customer_name, o.table_id,
-            o.fulfillment::text AS fulfillment, o.note, o.total_cents,
+            o.fulfillment::text AS fulfillment, o.note, o.total_cents, o.platform_fee_cents,
             o.refund_amount_cents, o.status::text AS status, o.pay_method::text AS pay_method,
             o.source::text AS source, o.profit_mode, o.cancel_reason,
             (o.created_at AT TIME ZONE 'Asia/Jakarta') AS created_wib,
@@ -769,6 +785,7 @@ pub async fn export_admin_orders_xlsx(
         fulfillment: String,
         note: String,
         total_cents: i32,
+        platform_fee_cents: i32,
         refund_amount_cents: i32,
         status: String,
         pay_method: String,
@@ -938,8 +955,12 @@ pub async fn export_admin_orders_xlsx(
         let dt = r.created_wib.date();
         let entry = day_map.entry(dt).or_default();
         if r.status == "done" {
-            let net_rev = (r.total_cents - r.refund_amount_cents) as i64;
-            let fee = if r.total_qty > 5 { 0 } else { (r.total_qty * 500) as i64 };
+            let net_rev = owner_net_revenue_cents(
+                r.total_cents,
+                r.platform_fee_cents,
+                r.refund_amount_cents,
+            ) as i64;
+            let fee = calculate_platform_fee_cents(&r.source, r.total_qty, false) as i64;
             done_count += 1;
             total_rev += net_rev;
             total_fee += fee;
@@ -1023,9 +1044,9 @@ pub async fn export_admin_orders_xlsx(
             12,
             2,
             if is_trial {
-                format!("Masa Uji Coba Gratis (Simulasi: Rp{total_fee} — Rp500/qty, gratis >5 qty)")
+                format!("Masa Uji Coba Gratis (Simulasi: Rp{total_fee} — Rp500/qty Online QR, gratis >5 qty & Kasir POS)")
             } else {
-                "Rp500/qty untuk order selesai dengan total qty <= 5 (gratis jika > 5 qty)".to_string()
+                "Rp500/qty untuk order Online QR selesai dengan total qty <= 5 (ditanggung pelanggan, gratis >5 qty & Kasir POS)".to_string()
             },
             &text_fmt,
         );
@@ -1130,8 +1151,16 @@ pub async fn export_admin_orders_xlsx(
                 _ => "Bungkus".to_string(),
             };
             let items_str = items_map.get(&r.id).map(|v| v.join("; ")).unwrap_or_default();
-            let net_rev = if is_done { (r.total_cents - r.refund_amount_cents) as f64 } else { 0.0 };
-            let fee = if is_done && r.total_qty <= 5 { (r.total_qty * 500) as f64 } else { 0.0 };
+            let net_rev = if is_done {
+                owner_net_revenue_cents(r.total_cents, r.platform_fee_cents, r.refund_amount_cents) as f64
+            } else {
+                0.0
+            };
+            let fee = if is_done {
+                calculate_platform_fee_cents(&r.source, r.total_qty, false) as f64
+            } else {
+                0.0
+            };
             let status_txt = match r.status.as_str() {
                 "done" => "Selesai",
                 "cancelled" => "Dibatalkan",
@@ -3667,7 +3696,7 @@ pub async fn get_admin_analytics(
         sqlx::query_as(
             r#"
             SELECT
-                COALESCE(SUM(o.total_cents) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
+                COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents ELSE o.total_cents - o.platform_fee_cents END) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
                 COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done')), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.canceled = FALSE AND o.status != 'cancelled' AND (o.payment_status = 'paid' OR o.status = 'done'))::bigint,
@@ -3709,7 +3738,7 @@ pub async fn get_admin_analytics(
     let (prev_rev_gross, prev_cogs_hpp, prev_refund): (i64, i64, i64) = sqlx::query_as(
         r#"
         SELECT
-            COALESCE(SUM(o.total_cents), 0)::bigint,
+            COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents ELSE o.total_cents - o.platform_fee_cents END), 0)::bigint,
             COALESCE(SUM(line_hpp.hpp) FILTER (WHERE o.profit_mode = 'COGS'), 0)::bigint,
             COALESCE(SUM(o.refund_amount_cents), 0)::bigint
         FROM orders o
@@ -3740,8 +3769,12 @@ pub async fn get_admin_analytics(
     let prev_profit = prev_rev - prev_cogs_hpp - prev_dp_cost;
 
     let pending_verify_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM orders WHERE status = 'waiting' AND payment_status = 'claimed'",
+        "SELECT COUNT(*)::bigint FROM orders
+         WHERE status = 'waiting'
+           AND payment_status = 'claimed'
+           AND (created_at AT TIME ZONE 'Asia/Jakarta')::date = $1",
     )
+    .bind(today)
     .fetch_one(pool.get_ref())
     .await?;
 
@@ -3750,7 +3783,7 @@ pub async fn get_admin_analytics(
             r#"
             SELECT
                 LEAST(23, GREATEST(7, EXTRACT(HOUR FROM (o.created_at AT TIME ZONE 'Asia/Jakarta'))::int)) AS hr,
-                COALESCE(SUM(o.total_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
+                COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents ELSE o.total_cents - o.platform_fee_cents END) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COALESCE(SUM(line_hpp.hpp) FILTER (WHERE (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.status = 'done')::bigint,
@@ -3819,7 +3852,7 @@ pub async fn get_admin_analytics(
             r#"
             SELECT
                 (o.created_at AT TIME ZONE 'Asia/Jakarta')::date AS dt,
-                COALESCE(SUM(o.total_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
+                COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents ELSE o.total_cents - o.platform_fee_cents END) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COALESCE(SUM(line_hpp.hpp) FILTER (WHERE (o.payment_status = 'paid' OR o.status = 'done') AND o.profit_mode = 'COGS'), 0)::bigint,
                 COALESCE(SUM(o.refund_amount_cents) FILTER (WHERE o.payment_status = 'paid' OR o.status = 'done'), 0)::bigint,
                 COUNT(*) FILTER (WHERE o.status = 'done')::bigint,

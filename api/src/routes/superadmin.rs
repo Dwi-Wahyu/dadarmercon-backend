@@ -54,6 +54,7 @@ pub async fn get_superadmin_analytics(
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
         WHERE o.status = 'done'
+          AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date = $1
           AND o.billing_id IS NULL
         GROUP BY o.id
@@ -125,6 +126,7 @@ pub async fn get_superadmin_analytics(
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
         WHERE o.status = 'done'
+          AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
         GROUP BY o.id
         "#,
