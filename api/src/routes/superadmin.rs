@@ -56,7 +56,7 @@ pub async fn get_superadmin_analytics(
         SELECT o.id, COALESCE(SUM(ol.qty), 0)::bigint AS total_qty
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
-        WHERE o.status = 'done'
+        WHERE (o.status = 'done' OR o.done_at IS NOT NULL)
           AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date = $1
           AND o.billing_id IS NULL
@@ -67,33 +67,54 @@ pub async fn get_superadmin_analytics(
     .fetch_all(pool.get_ref())
     .await?;
 
+    let today_verified_refund_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT order_id FROM disputes
+         WHERE type = 'refund'
+           AND sent_at IS NOT NULL
+           AND status IN ('approved', 'resolved')
+           AND (sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1",
+    )
+    .bind(today)
+    .fetch_all(pool.get_ref())
+    .await?;
+
     let mut today_simulated_fee: i64 = 0;
-    for (_, qty64) in &today_orders {
+    let mut today_same_day_reversal: i64 = 0;
+    for (oid, qty64) in &today_orders {
         let qty = *qty64 as i32;
         if qty <= free_threshold {
-            today_simulated_fee += (qty * fee_per_qty) as i64;
+            let fee = (qty * fee_per_qty) as i64;
+            today_simulated_fee += fee;
+            if today_verified_refund_ids.contains(oid) {
+                today_same_day_reversal += fee;
+            }
         }
     }
     let today_effective_fee: i64 = if is_trial { 0 } else { today_simulated_fee };
 
-    // Refund reversals resolved today
+    // Refund reversals verified (`sent_at IS NOT NULL`) for prior days' billings + same-day verified refunds
     let today_reversal: i64 = if is_trial {
         0
     } else {
-        sqlx::query_scalar(
+        let prior_reversal: i64 = sqlx::query_scalar(
             r#"
             SELECT COALESCE(SUM(bli.fee_cents), 0)::bigint
             FROM disputes d
             JOIN billing_line_items bli ON bli.order_id = d.order_id
+            JOIN weekly_billings orig_wb ON orig_wb.id = bli.billing_id
             WHERE d.type = 'refund'
-              AND d.status = 'resolved'
-              AND (COALESCE(d.resolved_at, d.updated_at) AT TIME ZONE 'Asia/Jakarta')::date = $1
+              AND d.sent_at IS NOT NULL
+              AND d.status IN ('approved', 'resolved')
+              AND orig_wb.is_trial_waived = FALSE
+              AND orig_wb.period_end < $1
+              AND (d.sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1
               AND bli.is_reversed = FALSE
             "#,
         )
         .bind(today)
         .fetch_one(pool.get_ref())
-        .await?
+        .await?;
+        prior_reversal + today_same_day_reversal
     };
 
     // Outstanding billings (pending + overdue, excluding trial-waived)

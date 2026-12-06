@@ -11,7 +11,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub fn spawn_background_jobs(pool: PgPool, r2: R2Service, hub: RealtimeHub, push: PushService) {
-    // Fast 30s loop: expire unpaid QRIS orders, auto-refund overdue claimed orders, auto-confirm 15-min refund payouts
+    // Fast 30s loop: expire unpaid QRIS orders, cancel overdue claimed orders, auto-confirm 15-min refund payouts
     let fast_pool = pool.clone();
     let fast_hub = hub.clone();
     let fast_push = push.clone();
@@ -23,9 +23,9 @@ pub fn spawn_background_jobs(pool: PgPool, r2: R2Service, hub: RealtimeHub, push
                 tracing::error!("Expire unpaid orders job error: {e}");
             }
             if let Err(e) =
-                auto_refund_expired_claimed_orders(&fast_pool, &fast_hub, &fast_push).await
+                cancel_expired_claimed_orders(&fast_pool, &fast_hub, &fast_push, None).await
             {
-                tracing::error!("Auto-refund expired claimed orders job error: {e}");
+                tracing::error!("Cancel expired claimed orders job error: {e}");
             }
             if let Err(e) = auto_confirm_refunds(&fast_pool, &fast_hub).await {
                 tracing::error!("Auto-confirm refunds job error: {e}");
@@ -141,11 +141,12 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     Ok(())
 }
 
-async fn auto_refund_expired_claimed_orders(
+pub async fn cancel_expired_claimed_orders(
     pool: &PgPool,
     hub: &RealtimeHub,
     push: &PushService,
-) -> Result<(), sqlx::Error> {
+    target_order_id: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
     let confirm_window_minutes: i32 =
         sqlx::query_scalar("SELECT confirm_window_minutes FROM store_config LIMIT 1")
             .fetch_optional(pool)
@@ -153,31 +154,35 @@ async fn auto_refund_expired_claimed_orders(
             .unwrap_or(10)
             .clamp(1, 60);
 
-    let due_orders: Vec<(Uuid, i32, i32, String)> = sqlx::query_as(
+    let due_orders: Vec<(Uuid, i32)> = sqlx::query_as(
         r#"
-        SELECT id, total_cents, queue_number, customer_name
+        SELECT id, queue_number
         FROM orders
         WHERE source = 'qr'
+          AND is_scheduled_booking = FALSE
           AND status = 'waiting'
           AND canceled = FALSE
           AND payment_status = 'claimed'
+          AND ($2::uuid IS NULL OR id = $2)
           AND COALESCE(proof_at, created_at) <= NOW() - ($1 * INTERVAL '1 minute')
         "#,
     )
     .bind(confirm_window_minutes)
+    .bind(target_order_id)
     .fetch_all(pool)
     .await?;
 
     if due_orders.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let cancel_reason = format!(
-        "Melewati batas waktu konfirmasi pembayaran kasir ({confirm_window_minutes} menit) — otomatis masuk Refund"
+        "Melewati batas waktu konfirmasi pembayaran kasir ({confirm_window_minutes} menit)"
     );
+    let mut any_cancelled = false;
     let mut any_stock_restored = false;
 
-    for (order_id, total_cents, queue_number, customer_name) in due_orders {
+    for (order_id, queue_number) in due_orders {
         let mut tx = pool.begin().await?;
         let res = sqlx::query(
             "UPDATE orders
@@ -186,6 +191,7 @@ async fn auto_refund_expired_claimed_orders(
                  cancel_reason = $2,
                  canceled_at = NOW()
              WHERE id = $1
+               AND is_scheduled_booking = FALSE
                AND status = 'waiting'
                AND canceled = FALSE
                AND payment_status = 'claimed'",
@@ -206,39 +212,8 @@ async fn auto_refund_expired_claimed_orders(
             }
         }
 
-        let has_refund: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = $1 AND type = 'refund')",
-        )
-        .bind(order_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let created_dispute_id = if !has_refund {
-            let dispute_id = Uuid::new_v4();
-            sqlx::query(
-                r#"
-                INSERT INTO disputes (
-                    id, order_id, type, status, amount_cents, reason, reason_label, description, photo_keys
-                ) VALUES (
-                    $1, $2, 'refund', 'open', $3, 'confirm_timeout',
-                    'Batas waktu konfirmasi pembayaran habis', $4, '[]'::jsonb
-                )
-                "#,
-            )
-            .bind(dispute_id)
-            .bind(order_id)
-            .bind(total_cents)
-            .bind(format!(
-                "Batas waktu konfirmasi bukti transfer QRIS ({confirm_window_minutes} menit) telah habis sebelum dikonfirmasi kasir. Pesanan dibatalkan otomatis dan masuk antrean refund."
-            ))
-            .execute(&mut *tx)
-            .await?;
-            Some(dispute_id)
-        } else {
-            None
-        };
-
         tx.commit().await?;
+        any_cancelled = true;
 
         hub.publish(
             "order.cancelled",
@@ -258,51 +233,24 @@ async fn auto_refund_expired_claimed_orders(
         )
         .await;
 
-        if let Some(dispute_id) = created_dispute_id {
-            hub.publish(
-                "dispute.updated",
-                serde_json::json!({
-                    "dispute_id": dispute_id,
-                    "order_id": order_id,
-                    "type": "refund",
-                    "status": "open",
-                    "queue_number": queue_number,
-                    "customer_name": &customer_name,
-                    "amount_cents": total_cents,
-                }),
-            )
-            .await;
-
-            push.notify_order(
-                pool,
-                order_id,
-                "Pesanan Masuk Refund Otomatis",
-                &format!(
-                    "Antrean #{queue_number:02} melewati batas waktu konfirmasi ({confirm_window_minutes} menit) dan masuk antrean refund."
-                ),
-                &format!("/order/{order_id}"),
-                &format!("auto-refund-{order_id}"),
-            )
-            .await;
-
-            push.notify_staff(
-                pool,
-                "Refund Otomatis Baru",
-                &format!(
-                    "Antrean #{queue_number:02} ({customer_name}) melewati batas waktu konfirmasi dan masuk daftar Refund."
-                ),
-                "/owner/disputes",
-                &format!("auto-refund-staff-{dispute_id}"),
-            )
-            .await;
-        }
+        push.notify_order(
+            pool,
+            order_id,
+            "Pesanan Dibatalkan Otomatis",
+            &format!(
+                "Antrean #{queue_number:02} dibatalkan otomatis karena melewati batas waktu konfirmasi pembayaran ({confirm_window_minutes} menit). Jika sudah membayar, silakan ajukan refund di halaman pesanan."
+            ),
+            &format!("/order/{order_id}"),
+            &format!("auto-cancel-confirm-{order_id}"),
+        )
+        .await;
     }
 
     if any_stock_restored {
         hub.publish("stock.updated", serde_json::json!({})).await;
     }
 
-    Ok(())
+    Ok(any_cancelled)
 }
 
 async fn auto_confirm_refunds(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sqlx::Error> {
@@ -349,16 +297,18 @@ async fn auto_confirm_refunds(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     Ok(())
 }
 
-/// Cancels/reverses platform commission for a refunded order once the refund is resolved.
-/// - If the order's daily billing is still unpaid (`pending`/`overdue`), immediately reduces the billing.
-/// - If the billing was already `paid`, leaves `is_reversed = FALSE` so the next daily billing applies the credit.
+/// Handles platform commission reversal for a refunded order once the refund payout is verified (`sent_at IS NOT NULL`) and resolved.
+/// - If the order's billing was trial-waived (Rp 0), marks `is_reversed = TRUE` so no credit is generated later.
+/// - For real billed orders (whether the original daily billing is `pending`, `overdue`, or `paid`),
+///   leaves `is_reversed = FALSE` so the reversal credit is applied in the next daily billing (`generate_billing_for_period`)
+///   without mutating previously generated daily invoices.
 pub async fn reverse_order_commission_tx(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let bli = sqlx::query_as::<_, (Uuid, Uuid, i32, String, bool)>(
+    let bli = sqlx::query_as::<_, (Uuid, bool)>(
         r#"
-        SELECT bli.id, bli.billing_id, bli.fee_cents, wb.status::text, wb.is_trial_waived
+        SELECT bli.id, wb.is_trial_waived
         FROM billing_line_items bli
         JOIN weekly_billings wb ON wb.id = bli.billing_id
         WHERE bli.order_id = $1 AND bli.is_reversed = FALSE
@@ -368,36 +318,12 @@ pub async fn reverse_order_commission_tx(
     .fetch_optional(&mut **tx)
     .await?;
 
-    if let Some((bli_id, billing_id, fee_cents, billing_status, is_trial_waived)) = bli {
+    if let Some((bli_id, is_trial_waived)) = bli {
         if is_trial_waived {
             sqlx::query("UPDATE billing_line_items SET is_reversed = TRUE WHERE id = $1")
                 .bind(bli_id)
                 .execute(&mut **tx)
                 .await?;
-            return Ok(());
-        }
-
-        if billing_status != "paid" && fee_cents > 0 {
-            sqlx::query(
-                "UPDATE billing_line_items
-                 SET is_reversed = TRUE, reversal_cents = $2, net_fee_cents = 0
-                 WHERE id = $1",
-            )
-            .bind(bli_id)
-            .bind(fee_cents)
-            .execute(&mut **tx)
-            .await?;
-
-            sqlx::query(
-                "UPDATE weekly_billings
-                 SET reversal_cents = reversal_cents + $2,
-                     net_fee_cents = gross_fee_cents - (reversal_cents + $2)
-                 WHERE id = $1",
-            )
-            .bind(billing_id)
-            .bind(fee_cents)
-            .execute(&mut **tx)
-            .await?;
         }
     }
 
@@ -516,7 +442,7 @@ pub async fn generate_billing_for_period(
         SELECT o.id, COALESCE(SUM(ol.qty), 0)::bigint AS total_qty
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
-        WHERE o.status = 'done'
+        WHERE (o.status = 'done' OR o.done_at IS NOT NULL)
           AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
           AND o.billing_id IS NULL
@@ -528,15 +454,20 @@ pub async fn generate_billing_for_period(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Check refund reversals resolved in this period (for already-billed paid orders)
+    // Check refund reversals whose transfer has been verified (`sent_at IS NOT NULL`) for previously billed orders.
+    // These apply to the next daily billing cycle without mutating prior days' invoices.
     let reversals = sqlx::query_as::<_, (Uuid, i32)>(
         r#"
         SELECT bli.id, bli.fee_cents
         FROM disputes d
         JOIN billing_line_items bli ON bli.order_id = d.order_id
+        JOIN weekly_billings orig_wb ON orig_wb.id = bli.billing_id
         WHERE d.type = 'refund'
-          AND d.status = 'resolved'
-          AND (COALESCE(d.resolved_at, d.updated_at) AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
+          AND d.sent_at IS NOT NULL
+          AND d.status IN ('approved', 'resolved')
+          AND orig_wb.is_trial_waived = FALSE
+          AND orig_wb.period_end < $1
+          AND (d.sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $2
           AND bli.is_reversed = FALSE
         "#,
     )
@@ -551,8 +482,13 @@ pub async fn generate_billing_for_period(
     }
 
     let resolved_refund_order_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT order_id FROM disputes WHERE type = 'refund' AND status = 'resolved'",
+        "SELECT DISTINCT order_id FROM disputes
+         WHERE type = 'refund'
+           AND sent_at IS NOT NULL
+           AND status IN ('approved', 'resolved')
+           AND (sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1",
     )
+    .bind(period_end)
     .fetch_all(&mut *tx)
     .await?;
 

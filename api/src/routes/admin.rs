@@ -14,7 +14,7 @@ use crate::services::suspend::{
     apply_browser_suspend_tx, extract_browser_id, record_proof_rejection_tx, ProofRejectionOutcome,
 };
 use actix_web::{delete, get, patch, post, put, web, HttpRequest, HttpResponse};
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, QueryBuilder};
@@ -45,6 +45,7 @@ pub struct AdminConfigDto {
     pub sound_order: bool,
     pub sound_proof: bool,
     pub profit_mode: String,
+    pub booking_cancel_cutoff_hours: i32,
     pub business_hours: Vec<BusinessHourDto>,
 }
 
@@ -75,12 +76,13 @@ pub async fn get_config(
         sound_order: bool,
         sound_proof: bool,
         profit_mode: String,
+        booking_cancel_cutoff_hours: i32,
     }
 
     let cfg = sqlx::query_as::<_, CfgRow>(
         "SELECT id, store_name, location, wa_number, qris_static, qris_nmid, qris_image_key,
                 open_mode, busy_mode, closed_note, pay_window_minutes, confirm_window_minutes, prep_minutes, receipt_footer, sound_order, sound_proof,
-                profit_mode
+                profit_mode, booking_cancel_cutoff_hours
          FROM store_config LIMIT 1",
     )
     .fetch_one(pool.get_ref())
@@ -126,6 +128,7 @@ pub async fn get_config(
         sound_order: cfg.sound_order,
         sound_proof: cfg.sound_proof,
         profit_mode: cfg.profit_mode,
+        booking_cancel_cutoff_hours: cfg.booking_cancel_cutoff_hours,
         business_hours,
     }))
 }
@@ -148,6 +151,7 @@ pub struct UpdateConfigReq {
     pub sound_order: Option<bool>,
     pub sound_proof: Option<bool>,
     pub profit_mode: Option<String>,
+    pub booking_cancel_cutoff_hours: Option<i32>,
 }
 
 #[patch("/config")]
@@ -172,9 +176,18 @@ pub async fn update_config(
         || body.prep_minutes.is_some()
         || body.receipt_footer.is_some()
         || body.closed_note.is_some()
-        || body.profit_mode.is_some();
+        || body.profit_mode.is_some()
+        || body.booking_cancel_cutoff_hours.is_some();
     if has_owner_fields {
         user.require_owner()?;
+    }
+
+    if let Some(cutoff) = body.booking_cancel_cutoff_hours {
+        if !(1..=12).contains(&cutoff) {
+            return Err(AppError::BadRequest(
+                "Batas batal booking harus antara 1 sampai 12 jam".into(),
+            ));
+        }
     }
 
     if let Some(ref mode) = body.open_mode {
@@ -264,9 +277,10 @@ pub async fn update_config(
             receipt_footer     = COALESCE($11, receipt_footer),
             sound_order        = COALESCE($12, sound_order),
             sound_proof        = COALESCE($13, sound_proof),
-            profit_mode            = COALESCE($14, profit_mode),
-            busy_mode              = COALESCE($15, busy_mode),
-            confirm_window_minutes = COALESCE($16, confirm_window_minutes)
+            profit_mode                 = COALESCE($14, profit_mode),
+            busy_mode                   = COALESCE($15, busy_mode),
+            confirm_window_minutes      = COALESCE($16, confirm_window_minutes),
+            booking_cancel_cutoff_hours = COALESCE($17, booking_cancel_cutoff_hours)
         WHERE id = $1
         "#,
     )
@@ -286,6 +300,7 @@ pub async fn update_config(
     .bind(body.profit_mode.as_deref())
     .bind(body.busy_mode)
     .bind(body.confirm_window_minutes)
+    .bind(body.booking_cancel_cutoff_hours)
     .execute(&mut *tx)
     .await?;
 
@@ -455,6 +470,7 @@ pub async fn create_pos_order(
         body.cash_received_cents,
         Some(user.id),
         None,
+        None,
     )
     .await?;
 
@@ -488,6 +504,7 @@ pub struct AdminOrdersQuery {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub q: Option<String>,
+    pub booking: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
 }
@@ -558,6 +575,7 @@ fn push_order_filters<'a>(
     date_from: Option<NaiveDate>,
     date_to: Option<NaiveDate>,
     q: &Option<String>,
+    booking: &Option<String>,
 ) {
     if let Some(ref statuses) = status_list {
         if !statuses.is_empty() {
@@ -603,6 +621,15 @@ fn push_order_filters<'a>(
             }
             qb.push(")");
         }
+    }
+    match booking.as_deref() {
+        Some("only") => {
+            qb.push(" AND o.is_scheduled_booking = TRUE");
+        }
+        Some("exclude") => {
+            qb.push(" AND o.is_scheduled_booking = FALSE");
+        }
+        _ => {}
     }
 }
 
@@ -667,9 +694,9 @@ pub async fn list_admin_orders(
          FROM orders o WHERE 1=1",
     );
 
-    push_order_filters(&mut count_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
-    push_order_filters(&mut summary_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
-    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
+    push_order_filters(&mut count_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q, &query.booking);
+    push_order_filters(&mut summary_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q, &query.booking);
+    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q, &query.booking);
 
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool.get_ref()).await?;
 
@@ -789,7 +816,7 @@ pub async fn export_admin_orders_xlsx(
         WHERE 1=1
         "#,
     );
-    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q);
+    push_order_filters(&mut data_qb, &status_list, &payment_list, &query.source, date_from, date_to, &query.q, &query.booking);
     data_qb.push(" ORDER BY o.created_at DESC LIMIT 5000");
 
     #[derive(sqlx::FromRow)]
@@ -1294,6 +1321,7 @@ pub struct UpdateOrderStatusReq {
     pub reject_reason: Option<String>,
     pub cancel_reason: Option<String>,
     pub prep_minutes: Option<i32>,
+    pub with_refund: Option<bool>,
 }
 
 #[patch("/admin/orders/{id}/status")]
@@ -1309,15 +1337,39 @@ pub async fn update_order_status(
     user.require_staff()?;
     let order_id = path.into_inner();
 
-    let current = sqlx::query_as::<_, (String, String, i32, i32, Option<String>)>(
-        "SELECT status::text, payment_status::text, prep_minutes, queue_number, browser_id FROM orders WHERE id = $1",
+    let current = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            i32,
+            i32,
+            Option<String>,
+            i32,
+            String,
+            bool,
+            Option<DateTime<Utc>>,
+        ),
+    >(
+        "SELECT status::text, payment_status::text, prep_minutes, queue_number, browser_id, total_cents, customer_name, is_scheduled_booking, scheduled_pickup_at
+         FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(pool.get_ref())
     .await?
     .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
 
-    let (status, payment_status, default_prep, queue_number, browser_id) = current;
+    let (
+        status,
+        payment_status,
+        default_prep,
+        queue_number,
+        browser_id,
+        total_cents,
+        customer_name,
+        is_scheduled_booking,
+        scheduled_pickup_at,
+    ) = current;
     let mut reject_result: Option<ProofRejectionOutcome> = None;
 
     match body.action.as_str() {
@@ -1339,7 +1391,11 @@ pub async fn update_order_status(
             push.notify_order(
                 pool.get_ref(),
                 order_id,
-                "Pembayaran Diterima",
+                if is_scheduled_booking {
+                    "Pembayaran Booking Diterima"
+                } else {
+                    "Pembayaran Diterima"
+                },
                 &format!("Pembayaran antrean #{queue_number:03} telah diverifikasi kasir."),
                 &format!("/order/{order_id}"),
                 &format!("order-pay-{order_id}"),
@@ -1479,7 +1535,11 @@ pub async fn update_order_status(
                 ));
             }
             let prep = body.prep_minutes.unwrap_or(default_prep).clamp(1, 120);
-            let eta_at = Utc::now() + Duration::minutes(prep as i64);
+            let eta_at = if is_scheduled_booking {
+                scheduled_pickup_at.unwrap_or_else(|| Utc::now() + Duration::minutes(prep as i64))
+            } else {
+                Utc::now() + Duration::minutes(prep as i64)
+            };
 
             sqlx::query(
                 "UPDATE orders SET status = 'cooking', eta_at = $2, prep_minutes = $3 WHERE id = $1",
@@ -1504,10 +1564,93 @@ pub async fn update_order_status(
             push.notify_order(
                 pool.get_ref(),
                 order_id,
-                "Pesanan Sedang Dimasak",
-                &format!("Antrean #{queue_number:03} sedang disiapkan (~{prep} menit)."),
+                if is_scheduled_booking {
+                    "Pesanan Booking Diproses"
+                } else {
+                    "Pesanan Sedang Dimasak"
+                },
+                &if is_scheduled_booking {
+                    format!("Booking #{queue_number:03} sedang disiapkan sesuai jadwal pengambilan.")
+                } else {
+                    format!("Antrean #{queue_number:03} sedang disiapkan (~{prep} menit).")
+                },
                 &format!("/order/{order_id}"),
                 &format!("order-cook-{order_id}"),
+            )
+            .await;
+        }
+        "mark_booking_ready" => {
+            if !is_scheduled_booking || status != "cooking" {
+                return Err(AppError::BadRequest(
+                    "Hanya pesanan booking berstatus cooking yang bisa ditandai selesai dibuat".into(),
+                ));
+            }
+            let ready_at: DateTime<Utc> = sqlx::query_scalar(
+                "UPDATE orders SET booking_ready_at = COALESCE(booking_ready_at, NOW()) WHERE id = $1 RETURNING booking_ready_at",
+            )
+            .bind(order_id)
+            .fetch_one(pool.get_ref())
+            .await?;
+
+            let updated_at = Utc::now().timestamp_millis();
+            hub.publish(
+                "order.status_changed",
+                serde_json::json!({
+                    "order_id": order_id,
+                    "status": "cooking",
+                    "booking_ready_at": ready_at.timestamp_millis(),
+                    "updated_at": updated_at,
+                }),
+            )
+            .await;
+            push.notify_order(
+                pool.get_ref(),
+                order_id,
+                "Pesanan Booking Siap Diambil!",
+                &format!("Booking #{queue_number:03} telah selesai dibuat dan siap diambil di kedai."),
+                &format!("/order/{order_id}"),
+                &format!("order-booking-ready-{order_id}"),
+            )
+            .await;
+        }
+        "mark_booking_picked_up" => {
+            if !is_scheduled_booking || status != "cooking" {
+                return Err(AppError::BadRequest(
+                    "Hanya pesanan booking berstatus cooking yang bisa ditandai telah diambil".into(),
+                ));
+            }
+            let (ready_at, picked_at): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+                "UPDATE orders
+                 SET status = 'done',
+                     booking_ready_at = COALESCE(booking_ready_at, NOW()),
+                     booking_picked_up_at = NOW(),
+                     done_at = COALESCE(done_at, NOW())
+                 WHERE id = $1
+                 RETURNING booking_ready_at, booking_picked_up_at",
+            )
+            .bind(order_id)
+            .fetch_one(pool.get_ref())
+            .await?;
+
+            let updated_at = Utc::now().timestamp_millis();
+            hub.publish(
+                "order.status_changed",
+                serde_json::json!({
+                    "order_id": order_id,
+                    "status": "done",
+                    "booking_ready_at": ready_at.timestamp_millis(),
+                    "booking_picked_up_at": picked_at.timestamp_millis(),
+                    "updated_at": updated_at,
+                }),
+            )
+            .await;
+            push.notify_order(
+                pool.get_ref(),
+                order_id,
+                "Pesanan Booking Selesai",
+                &format!("Booking #{queue_number:03} telah diambil. Terima kasih!"),
+                &format!("/order/{order_id}"),
+                &format!("order-done-{order_id}"),
             )
             .await;
         }
@@ -1517,7 +1660,7 @@ pub async fn update_order_status(
                     "Pesanan hanya bisa ditandai selesai dari status cooking".into(),
                 ));
             }
-            sqlx::query("UPDATE orders SET status = 'done' WHERE id = $1")
+            sqlx::query("UPDATE orders SET status = 'done', done_at = COALESCE(done_at, NOW()) WHERE id = $1")
                 .bind(order_id)
                 .execute(pool.get_ref())
                 .await?;
@@ -1555,6 +1698,9 @@ pub async fn update_order_status(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Dibatalkan oleh kasir");
 
+            let should_create_refund = body.with_refund.unwrap_or(payment_status == "paid")
+                && matches!(payment_status.as_str(), "paid" | "claimed");
+
             let mut tx = pool.begin().await?;
             sqlx::query(
                 "UPDATE orders SET status = 'cancelled', canceled = TRUE, cancel_reason = $2, canceled_at = NOW() WHERE id = $1",
@@ -1565,6 +1711,46 @@ pub async fn update_order_status(
             .await?;
 
             let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+
+            let created_refund_dispute_id = if should_create_refund {
+                let has_refund: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM disputes
+                        WHERE order_id = $1 AND type = 'refund'
+                          AND status IN ('open', 'reviewing', 'approved', 'resolved')
+                    )",
+                )
+                .bind(order_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+                if !has_refund {
+                    let dispute_id = Uuid::new_v4();
+                    sqlx::query(
+                        r#"
+                        INSERT INTO disputes (
+                            id, order_id, type, status, amount_cents, refund_amount_cents,
+                            reason, reason_label, description, photo_keys
+                        ) VALUES (
+                            $1, $2, 'refund', 'open', $3, $3,
+                            'store_cancel', 'Pembatalan & Refund oleh Kedai', $4, '[]'::jsonb
+                        )
+                        "#,
+                    )
+                    .bind(dispute_id)
+                    .bind(order_id)
+                    .bind(total_cents)
+                    .bind(reason)
+                    .execute(&mut *tx)
+                    .await?;
+                    Some(dispute_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             tx.commit().await?;
 
             let updated_at = Utc::now().timestamp_millis();
@@ -1585,15 +1771,43 @@ pub async fn update_order_status(
             if restored {
                 hub.publish("stock.updated", serde_json::json!({})).await;
             }
-            push.notify_order(
-                pool.get_ref(),
-                order_id,
-                "Pesanan Dibatalkan",
-                reason,
-                &format!("/order/{order_id}"),
-                &format!("order-cancel-{order_id}"),
-            )
-            .await;
+            if let Some(dispute_id) = created_refund_dispute_id {
+                hub.publish(
+                    "dispute.updated",
+                    serde_json::json!({
+                        "dispute_id": dispute_id,
+                        "order_id": order_id,
+                        "type": "refund",
+                        "status": "open",
+                        "reason": "store_cancel",
+                        "amount_cents": total_cents,
+                        "queue_number": queue_number,
+                        "customer_name": &customer_name,
+                    }),
+                )
+                .await;
+                push.notify_order(
+                    pool.get_ref(),
+                    order_id,
+                    "Pesanan Dibatalkan — Status Refund",
+                    &format!(
+                        "Pesanan #{queue_number:03} dibatalkan kedai ({reason}). Klik untuk proses pengembalian dana via WhatsApp (maks. 1×24 jam)."
+                    ),
+                    &format!("/order/{order_id}"),
+                    &format!("order-refund-store-{order_id}"),
+                )
+                .await;
+            } else {
+                push.notify_order(
+                    pool.get_ref(),
+                    order_id,
+                    "Pesanan Dibatalkan",
+                    reason,
+                    &format!("/order/{order_id}"),
+                    &format!("order-cancel-{order_id}"),
+                )
+                .await;
+            }
         }
         other => {
             return Err(AppError::BadRequest(format!("Action '{other}' tidak dikenal")));
@@ -3374,25 +3588,31 @@ pub async fn update_dispute(
 
     let mut tx = pool.begin().await?;
 
-    let existing = sqlx::query_as::<_, (Uuid, String, String, i32)>(
-        "SELECT order_id, type::text, status::text, amount_cents FROM disputes WHERE id = $1 FOR UPDATE",
+    let existing = sqlx::query_as::<_, (Uuid, String, String, i32, Option<chrono::DateTime<Utc>>)>(
+        "SELECT order_id, type::text, status::text, amount_cents, sent_at FROM disputes WHERE id = $1 FOR UPDATE",
     )
     .bind(dispute_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Sengketa tidak ditemukan".into()))?;
 
-    let (order_id, kind, prev_status, claimed_amount) = existing;
+    let (order_id, kind, prev_status, claimed_amount, sent_at) = existing;
     if prev_status == "resolved" || prev_status == "rejected" {
         return Err(AppError::BadRequest("Sengketa sudah ditutup".into()));
     }
 
-    // Refund approval goes to 'approved' (waiting payout confirmation) unless resolved directly
+    // Refund approval goes to 'approved' (waiting payout confirmation) unless already approved & sent
     let target_status = if body.status == "resolved" && kind == "refund" && prev_status != "approved" {
         "approved".to_string()
     } else {
         body.status.clone()
     };
+
+    if target_status == "resolved" && kind == "refund" && sent_at.is_none() {
+        return Err(AppError::BadRequest(
+            "Verifikasi dana dikirim terlebih dahulu sebelum menyelesaikan refund".into(),
+        ));
+    }
 
     let refund_amount = if (target_status == "approved" || target_status == "resolved") && kind == "refund" {
         body.refund_amount_cents.unwrap_or(claimed_amount).max(0)
@@ -3567,14 +3787,25 @@ pub async fn complete_wa_refund(
     .ok_or_else(|| AppError::NotFound("Sengketa tidak ditemukan".into()))?;
 
     let (order_id, kind, status, reason, amount_cents) = row;
-    if kind != "refund" || !matches!(reason.as_str(), "confirm_timeout" | "customer_cancel_15s") {
+    if kind != "refund"
+        || !matches!(
+            reason.as_str(),
+            "confirm_timeout" | "customer_cancel_15s" | "booking_cancel" | "store_cancel" | "late"
+        )
+    {
         return Err(AppError::BadRequest(
-            "Aksi ini hanya untuk antrean refund timeout atau batal 15 detik".into(),
+            "Aksi ini hanya untuk antrean refund via WhatsApp".into(),
         ));
     }
     if status == "resolved" || status == "rejected" {
         return Err(AppError::BadRequest("Refund ini sudah diselesaikan".into()));
     }
+
+    let ord_state: Option<(String, bool)> =
+        sqlx::query_as("SELECT status::text, canceled FROM orders WHERE id = $1 FOR UPDATE")
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     sqlx::query(
         "UPDATE disputes
@@ -3592,12 +3823,29 @@ pub async fn complete_wa_refund(
     .await?;
 
     sqlx::query(
-        "UPDATE orders SET refund_amount_cents = CASE WHEN refund_amount_cents > 0 THEN refund_amount_cents ELSE $2 END WHERE id = $1",
+        "UPDATE orders
+         SET refund_amount_cents = CASE WHEN refund_amount_cents > 0 THEN refund_amount_cents ELSE $2 END,
+             status = 'cancelled',
+             canceled = TRUE,
+             cancel_reason = COALESCE(NULLIF(cancel_reason, ''), 'Refund selesai diproses via WhatsApp'),
+             canceled_at = COALESCE(canceled_at, NOW())
+         WHERE id = $1",
     )
     .bind(order_id)
     .bind(amount_cents)
     .execute(&mut *tx)
     .await?;
+
+    let mut order_cancelled = false;
+    let mut stock_restored = false;
+    if let Some((ord_status, was_canceled)) = ord_state {
+        if !was_canceled && ord_status != "cancelled" {
+            order_cancelled = true;
+            if ord_status == "waiting" {
+                stock_restored = restore_order_stock_tx(&mut tx, order_id).await?;
+            }
+        }
+    }
 
     reverse_order_commission_tx(&mut tx, order_id).await?;
     tx.commit().await?;
@@ -3611,6 +3859,30 @@ pub async fn complete_wa_refund(
         }),
     )
     .await;
+
+    if order_cancelled {
+        hub.publish(
+            "order.cancelled",
+            serde_json::json!({
+                "order_id": order_id,
+                "cancel_reason": "Refund selesai diproses via WhatsApp",
+            }),
+        )
+        .await;
+        hub.publish(
+            "order.status_changed",
+            serde_json::json!({
+                "order_id": order_id,
+                "status": "cancelled",
+                "updated_at": Utc::now().timestamp_millis(),
+            }),
+        )
+        .await;
+    }
+
+    if stock_restored {
+        hub.publish("stock.updated", serde_json::json!({})).await;
+    }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "ok": true,

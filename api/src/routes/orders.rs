@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::services::cron::reverse_order_commission_tx;
+use crate::services::cron::{cancel_expired_claimed_orders, reverse_order_commission_tx};
 use crate::services::push::PushService;
 use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
@@ -42,6 +42,13 @@ pub struct OrderLineInput {
     pub qty: i32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BookingInput {
+    pub is_scheduled_booking: bool,
+    pub scheduled_pickup_time: Option<String>,
+    pub scheduled_pickup_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Deserialize)]
 pub struct CreateOrderReq {
     pub customer_name: String,
@@ -53,6 +60,12 @@ pub struct CreateOrderReq {
     pub lines: Vec<OrderLineInput>,
     #[serde(default)]
     pub browser_id: Option<String>,
+    #[serde(default)]
+    pub is_scheduled_booking: bool,
+    #[serde(default)]
+    pub scheduled_pickup_time: Option<String>,
+    #[serde(default)]
+    pub scheduled_pickup_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +148,7 @@ pub struct OrderDto {
     pub qris_payload: Option<String>,
     pub pay_by: i64,
     pub eta_at: Option<i64>,
+    pub done_at: Option<i64>,
     pub proof_at: Option<i64>,
     pub proof_url: Option<String>,
     pub proof_reject_reason: Option<String>,
@@ -145,6 +159,12 @@ pub struct OrderDto {
     pub cash_change_cents: Option<i32>,
     pub refund_amount_cents: i32,
     pub stock_restored: bool,
+    pub is_scheduled_booking: bool,
+    pub scheduled_pickup_time: Option<String>,
+    pub scheduled_pickup_at: Option<i64>,
+    pub booking_ready_at: Option<i64>,
+    pub booking_picked_up_at: Option<i64>,
+    pub cancelled_via_booking: bool,
     pub lines: Vec<OrderLineDto>,
     pub disputes: Vec<OrderDisputeDto>,
     pub review: Option<OrderReviewDto>,
@@ -223,6 +243,7 @@ pub async fn build_order_dtos_batch(
         qris_payload: Option<String>,
         pay_by: chrono::DateTime<Utc>,
         eta_at: Option<chrono::DateTime<Utc>>,
+        done_at: Option<chrono::DateTime<Utc>>,
         proof_at: Option<chrono::DateTime<Utc>>,
         proof_object_key: Option<String>,
         proof_reject_reason: Option<String>,
@@ -233,6 +254,12 @@ pub async fn build_order_dtos_batch(
         cash_change_cents: Option<i32>,
         refund_amount_cents: i32,
         stock_restored: bool,
+        is_scheduled_booking: bool,
+        scheduled_pickup_time: Option<String>,
+        scheduled_pickup_at: Option<chrono::DateTime<Utc>>,
+        booking_ready_at: Option<chrono::DateTime<Utc>>,
+        booking_picked_up_at: Option<chrono::DateTime<Utc>>,
+        cancelled_via_booking: bool,
         created_at: chrono::DateTime<Utc>,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -242,11 +269,13 @@ pub async fn build_order_dtos_batch(
         SELECT o.id, o.queue_number, o.ref AS ref_code, o.customer_name, o.table_id, o.fulfillment::text AS fulfillment, o.note,
                o.subtotal_cents, o.platform_fee_cents, o.total_cents,
                o.status::text AS status, o.payment_status::text AS payment_status, o.pay_method::text AS pay_method, o.source::text AS source, o.profit_mode, o.qris_payload,
-               o.pay_by, o.eta_at, o.proof_at, o.proof_object_key, o.proof_reject_reason,
+               o.pay_by, o.eta_at, o.done_at, o.proof_at, o.proof_object_key, o.proof_reject_reason,
                o.proof_rejection_count,
                COALESCE(bs.fictitious_order_count, 0)::int AS customer_rejection_count,
                o.cancel_reason, o.cash_received_cents, o.cash_change_cents,
                o.refund_amount_cents, o.stock_restored,
+               o.is_scheduled_booking, o.scheduled_pickup_time, o.scheduled_pickup_at,
+               o.booking_ready_at, o.booking_picked_up_at, o.cancelled_via_booking,
                o.created_at, o.updated_at
         FROM orders o
         LEFT JOIN browser_suspends bs ON bs.browser_id = o.browser_id
@@ -437,6 +466,7 @@ pub async fn build_order_dtos_batch(
             qris_payload: row.qris_payload,
             pay_by: row.pay_by.timestamp_millis(),
             eta_at: row.eta_at.map(|d| d.timestamp_millis()),
+            done_at: row.done_at.map(|d| d.timestamp_millis()),
             proof_at: row.proof_at.map(|d| d.timestamp_millis()),
             proof_url,
             proof_reject_reason: row.proof_reject_reason,
@@ -447,6 +477,12 @@ pub async fn build_order_dtos_batch(
             cash_change_cents: row.cash_change_cents,
             refund_amount_cents: row.refund_amount_cents,
             stock_restored: row.stock_restored,
+            is_scheduled_booking: row.is_scheduled_booking,
+            scheduled_pickup_time: row.scheduled_pickup_time,
+            scheduled_pickup_at: row.scheduled_pickup_at.map(|d| d.timestamp_millis()),
+            booking_ready_at: row.booking_ready_at.map(|d| d.timestamp_millis()),
+            booking_picked_up_at: row.booking_picked_up_at.map(|d| d.timestamp_millis()),
+            cancelled_via_booking: row.cancelled_via_booking,
             lines: lines_by_order.remove(&row.id).unwrap_or_default(),
             disputes: disputes_by_order.remove(&row.id).unwrap_or_default(),
             review: reviews_by_order.remove(&row.id),
@@ -603,6 +639,85 @@ async fn generate_short_ref_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Str
     Ok(format!("DM-{date_part}-{tail:06}"))
 }
 
+async fn validate_booking_slot_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    open_mode: &str,
+    fulfillment: &str,
+    booking: &BookingInput,
+) -> Result<Option<(String, DateTime<Utc>)>, AppError> {
+    if !booking.is_scheduled_booking {
+        return Ok(None);
+    }
+    if fulfillment != "pickup" {
+        return Err(AppError::BadRequest(
+            "Booking Ambil Nanti hanya berlaku untuk metode Pick Up".into(),
+        ));
+    }
+    let pickup_at = booking.scheduled_pickup_at.ok_or_else(|| {
+        AppError::BadRequest("Waktu pengambilan booking wajib dipilih".into())
+    })?;
+    let now = Utc::now();
+    if pickup_at <= now + Duration::minutes(5) {
+        return Err(AppError::Unprocessable(
+            "Jam pengambilan booking sudah terlewat atau terlalu dekat".into(),
+            "BOOKING_TIME_INVALID",
+        ));
+    }
+    if pickup_at > now + Duration::days(8) {
+        return Err(AppError::Unprocessable(
+            "Booking hanya dapat dilakukan maksimal 7 hari ke depan".into(),
+            "BOOKING_TIME_INVALID",
+        ));
+    }
+
+    let pickup_wib = pickup_at + Duration::hours(7);
+    let now_wib = now + Duration::hours(7);
+    let pickup_t = pickup_wib.time();
+    let dow = pickup_wib.weekday().num_days_from_sunday() as i32;
+
+    if let Some(ref raw_time) = booking.scheduled_pickup_time {
+        let trimmed = raw_time.trim();
+        if !trimmed.is_empty() && NaiveTime::parse_from_str(trimmed, "%H:%M").is_err() {
+            return Err(AppError::BadRequest(
+                "Format jam booking tidak valid (HH:MM)".into(),
+            ));
+        }
+    }
+
+    let row = sqlx::query_as::<_, (bool, Option<NaiveTime>, Option<NaiveTime>)>(
+        "SELECT is_closed, open_time, close_time FROM business_hours WHERE day_of_week = $1",
+    )
+    .bind(dow)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let is_today_override_open =
+        open_mode == "open" && pickup_wib.date_naive() == now_wib.date_naive();
+    if !is_today_override_open {
+        let Some((is_closed, Some(open_t), Some(close_t))) = row else {
+            return Err(AppError::Unprocessable(
+                "Jadwal operasional untuk hari booking tidak tersedia".into(),
+                "BOOKING_DAY_CLOSED",
+            ));
+        };
+        if is_closed {
+            return Err(AppError::Unprocessable(
+                "Kedai tutup pada hari yang dipilih".into(),
+                "BOOKING_DAY_CLOSED",
+            ));
+        }
+        if pickup_t < open_t || pickup_t > close_t {
+            return Err(AppError::Unprocessable(
+                "Jam pengambilan harus berada di dalam jam operasional kedai".into(),
+                "BOOKING_TIME_INVALID",
+            ));
+        }
+    }
+
+    let formatted_time = pickup_wib.format("%H:%M").to_string();
+    Ok(Some((formatted_time, pickup_at)))
+}
+
 pub async fn insert_order_tx(
     pool: &PgPool,
     customer_name: &str,
@@ -615,6 +730,7 @@ pub async fn insert_order_tx(
     cash_received_cents: Option<i32>,
     created_by: Option<Uuid>,
     browser_id: Option<&str>,
+    booking: Option<&BookingInput>,
 ) -> Result<(Uuid, i32, String, i32, Option<String>, i64, bool), AppError> {
     if customer_name.trim().is_empty() {
         return Err(AppError::BadRequest("Nama pemesan wajib diisi".into()));
@@ -664,12 +780,23 @@ pub async fn insert_order_tx(
     .fetch_one(&mut *tx)
     .await?;
 
-    if source == "qr" && !is_store_open_tx(&mut tx, &open_mode).await? {
+    let is_booking = booking.is_some_and(|b| b.is_scheduled_booking);
+    if source == "qr" && !is_booking && !is_store_open_tx(&mut tx, &open_mode).await? {
         return Err(AppError::Unprocessable(
             "Kedai sedang tutup saat ini".into(),
             "STORE_CLOSED",
         ));
     }
+
+    let validated_booking = if let Some(b) = booking {
+        validate_booking_slot_tx(&mut tx, &open_mode, fulfillment, b).await?
+    } else {
+        None
+    };
+    let (is_scheduled_booking, scheduled_pickup_time, scheduled_pickup_at) = match validated_booking {
+        Some((t, dt)) => (true, Some(t), Some(dt)),
+        None => (false, None, None),
+    };
 
     // Lock involved menu items and addons in deterministic UUID order to prevent race conditions
     let mut menu_id_set = BTreeSet::new();
@@ -980,12 +1107,14 @@ pub async fn insert_order_tx(
           id, queue_number, ref, customer_name, table_id, fulfillment, note,
           subtotal_cents, platform_fee_cents, total_cents, status, payment_status, pay_method, source, profit_mode,
           qris_payload, pay_window_minutes, prep_minutes, pay_by, eta_at,
-          cash_received_cents, cash_change_cents, stock_deducted, created_by, browser_id
+          cash_received_cents, cash_change_cents, stock_deducted, created_by, browser_id,
+          is_scheduled_booking, scheduled_pickup_time, scheduled_pickup_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6::fulfillment_type, $7,
           $8, $9, $10, $11::order_status, $12::payment_status, $13::pay_method, $14::order_source, $15,
           $16, $17, $18, $19, $20,
-          $21, $22, $23, $24, $25
+          $21, $22, $23, $24, $25,
+          $26, $27, $28
         )
         "#,
     )
@@ -1014,6 +1143,9 @@ pub async fn insert_order_tx(
     .bind(&stock_json)
     .bind(created_by)
     .bind(browser_id)
+    .bind(is_scheduled_booking)
+    .bind(&scheduled_pickup_time)
+    .bind(scheduled_pickup_at)
     .execute(&mut *tx)
     .await?;
 
@@ -1078,6 +1210,18 @@ pub async fn create_order(
             })
             .map(str::to_string)
     });
+    let booking_input = if body.is_scheduled_booking {
+        Some(BookingInput {
+            is_scheduled_booking: true,
+            scheduled_pickup_time: body.scheduled_pickup_time.clone(),
+            scheduled_pickup_at: body
+                .scheduled_pickup_at
+                .and_then(DateTime::<Utc>::from_timestamp_millis),
+        })
+    } else {
+        None
+    };
+
     let (order_id, queue_number, ref_code, total_cents, qris_payload, pay_by, stock_changed) =
         insert_order_tx(
             pool.get_ref(),
@@ -1091,6 +1235,7 @@ pub async fn create_order(
             None,
             None,
             browser_id.as_deref(),
+            booking_input.as_ref(),
         )
         .await?;
 
@@ -1104,6 +1249,9 @@ pub async fn create_order(
             "total_cents": total_cents,
             "source": "qr",
             "payment_status": "unpaid",
+            "is_scheduled_booking": body.is_scheduled_booking,
+            "scheduled_pickup_time": body.scheduled_pickup_time,
+            "scheduled_pickup_at": body.scheduled_pickup_at,
         }),
     )
     .await;
@@ -1121,6 +1269,9 @@ pub async fn create_order(
         "pay_by": pay_by,
         "status": "waiting",
         "payment_status": "unpaid",
+        "is_scheduled_booking": body.is_scheduled_booking,
+        "scheduled_pickup_time": body.scheduled_pickup_time,
+        "scheduled_pickup_at": body.scheduled_pickup_at,
     })))
 }
 
@@ -1169,6 +1320,7 @@ pub async fn lookup_order_by_ref(
 async fn expire_order_if_lapsed(
     pool: &PgPool,
     hub: &RealtimeHub,
+    push: &PushService,
     order_id: Uuid,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
@@ -1234,7 +1386,11 @@ async fn expire_order_if_lapsed(
             )
             .await;
         }
+    } else {
+        tx.rollback().await?;
     }
+
+    let _ = cancel_expired_claimed_orders(pool, hub, push, Some(order_id)).await;
 
     Ok(())
 }
@@ -1244,10 +1400,11 @@ pub async fn get_order(
     pool: web::Data<PgPool>,
     r2: web::Data<R2Service>,
     hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
     path: web::Path<Uuid>,
 ) -> Result<HttpResponse, AppError> {
     let order_id = path.into_inner();
-    let _ = expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), order_id).await;
+    let _ = expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), push.get_ref(), order_id).await;
     let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
     Ok(HttpResponse::Ok().json(dto))
 }
@@ -1257,10 +1414,11 @@ pub async fn expire_order(
     pool: web::Data<PgPool>,
     r2: web::Data<R2Service>,
     hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
     path: web::Path<Uuid>,
 ) -> Result<HttpResponse, AppError> {
     let order_id = path.into_inner();
-    expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), order_id).await?;
+    expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), push.get_ref(), order_id).await?;
     let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
     Ok(HttpResponse::Ok().json(dto))
 }
@@ -1412,6 +1570,195 @@ pub async fn cancel_order_by_customer(
     Ok(HttpResponse::Ok().json(dto))
 }
 
+#[post("/orders/{id}/cancel-booking")]
+pub async fn cancel_booking_by_customer(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
+    path: web::Path<Uuid>,
+    body: web::Json<CustomerCancelReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let reason = body.reason.trim();
+    if reason.chars().count() < 10 {
+        return Err(AppError::BadRequest(
+            "Alasan pembatalan minimal 10 karakter".into(),
+        ));
+    }
+    let clean_reason: String = reason.chars().take(200).collect();
+
+    let mut tx = pool.begin().await?;
+
+    #[derive(sqlx::FromRow)]
+    struct BookingCancelRow {
+        status: String,
+        payment_status: String,
+        canceled: bool,
+        source: String,
+        total_cents: i32,
+        queue_number: i32,
+        customer_name: String,
+        is_scheduled_booking: bool,
+        scheduled_pickup_at: Option<DateTime<Utc>>,
+        booking_ready_at: Option<DateTime<Utc>>,
+        proof_object_key: Option<String>,
+    }
+
+    let row = sqlx::query_as::<_, BookingCancelRow>(
+        "SELECT status::text AS status, payment_status::text AS payment_status, canceled,
+                source::text AS source, total_cents, queue_number, customer_name,
+                is_scheduled_booking, scheduled_pickup_at, booking_ready_at, proof_object_key
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    if !row.is_scheduled_booking || row.source != "qr" || row.canceled || !matches!(row.status.as_str(), "waiting" | "cooking") {
+        return Err(AppError::Unprocessable(
+            "Pesanan booking sudah selesai atau tidak dapat dibatalkan".into(),
+            "CANCEL_BLOCKED",
+        ));
+    }
+
+    if row.booking_ready_at.is_some() {
+        return Err(AppError::Unprocessable(
+            "Pesanan booking sudah selesai dibuat dan siap diambil sehingga tidak dapat dibatalkan.".into(),
+            "BOOKING_READY_LOCKED",
+        ));
+    }
+
+    let cutoff_hours: i32 = sqlx::query_scalar(
+        "SELECT booking_cancel_cutoff_hours FROM store_config LIMIT 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let scheduled_at = row.scheduled_pickup_at.ok_or_else(|| {
+        AppError::Unprocessable("Jadwal pengambilan booking tidak ditemukan".into(), "CANCEL_BLOCKED")
+    })?;
+    if Utc::now() > scheduled_at - Duration::hours(cutoff_hours as i64) {
+        return Err(AppError::Unprocessable(
+            format!("Batas waktu pembatalan booking maksimal {cutoff_hours} jam sebelum jam pengambilan."),
+            "BOOKING_CUTOFF_PASSED",
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE orders
+         SET status = 'cancelled',
+             canceled = TRUE,
+             cancel_reason = $2,
+             canceled_at = NOW(),
+             cancelled_via_booking = TRUE
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(&clean_reason)
+    .execute(&mut *tx)
+    .await?;
+
+    let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+
+    let has_proof = row.proof_object_key.is_some()
+        || matches!(row.payment_status.as_str(), "claimed" | "paid");
+    let created_dispute_id = if has_proof {
+        let has_refund: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = $1 AND type = 'refund')",
+        )
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if !has_refund {
+            let dispute_id = Uuid::new_v4();
+            sqlx::query(
+                r#"
+                INSERT INTO disputes (
+                    id, order_id, type, status, amount_cents, refund_amount_cents,
+                    reason, reason_label, description, photo_keys
+                ) VALUES (
+                    $1, $2, 'refund', 'open', $3, $3,
+                    'booking_cancel', 'Pembatalan booking oleh pelanggan', $4, '[]'::jsonb
+                )
+                "#,
+            )
+            .bind(dispute_id)
+            .bind(order_id)
+            .bind(row.total_cents)
+            .bind(&clean_reason)
+            .execute(&mut *tx)
+            .await?;
+            Some(dispute_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    tx.commit().await?;
+
+    hub.publish(
+        "order.cancelled",
+        serde_json::json!({
+            "order_id": order_id,
+            "cancel_reason": &clean_reason,
+            "is_scheduled_booking": true,
+            "cancelled_via_booking": true,
+        }),
+    )
+    .await;
+    hub.publish(
+        "order.status_changed",
+        serde_json::json!({
+            "order_id": order_id,
+            "status": "cancelled",
+            "is_scheduled_booking": true,
+            "cancelled_via_booking": true,
+            "updated_at": Utc::now().timestamp_millis(),
+        }),
+    )
+    .await;
+    if restored {
+        hub.publish("stock.updated", serde_json::json!({})).await;
+    }
+
+    if let Some(dispute_id) = created_dispute_id {
+        hub.publish(
+            "dispute.updated",
+            serde_json::json!({
+                "dispute_id": dispute_id,
+                "order_id": order_id,
+                "type": "refund",
+                "status": "open",
+                "amount_cents": row.total_cents,
+                "queue_number": row.queue_number,
+                "customer_name": &row.customer_name,
+            }),
+        )
+        .await;
+        push.notify_staff(
+            pool.get_ref(),
+            "Pembatalan Booking & Refund",
+            &format!(
+                "Booking #{:02} ({}) dibatalkan pelanggan (Rp{}). Masuk antrean refund WA.",
+                row.queue_number, row.customer_name, row.total_cents
+            ),
+            "/owner/disputes",
+            &format!("dispute-{dispute_id}"),
+        )
+        .await;
+    }
+
+    let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    Ok(HttpResponse::Ok().json(dto))
+}
+
 #[derive(Deserialize)]
 pub struct UploadUrlReq {
     pub content_type: String,
@@ -1485,7 +1832,7 @@ pub async fn confirm_proof(
         return Err(AppError::BadRequest("object_key tidak sesuai dengan order".into()));
     }
 
-    let updated: Option<(i32, String, String, i32)> = sqlx::query_as(
+    let updated: Option<(i32, String, String, i32, bool)> = sqlx::query_as(
         r#"
         UPDATE orders
         SET proof_object_key = $1,
@@ -1494,7 +1841,7 @@ pub async fn confirm_proof(
             payment_status = 'claimed',
             proof_reject_reason = NULL
         WHERE id = $2 AND status != 'cancelled' AND payment_status IN ('unpaid', 'rejected')
-        RETURNING queue_number, ref, customer_name, total_cents
+        RETURNING queue_number, ref, customer_name, total_cents, is_scheduled_booking
         "#,
     )
     .bind(&body.object_key)
@@ -1502,7 +1849,7 @@ pub async fn confirm_proof(
     .fetch_optional(pool.get_ref())
     .await?;
 
-    let Some((queue_number, ref_code, customer_name, total_cents)) = updated else {
+    let Some((queue_number, ref_code, customer_name, total_cents, is_scheduled_booking)) = updated else {
         return Err(AppError::Unprocessable(
             "Pesanan tidak ditemukan, dibatalkan, atau bukti sudah dikirim".into(),
             "PROOF_ALREADY_SUBMITTED",
@@ -1519,15 +1866,25 @@ pub async fn confirm_proof(
             "ref": ref_code,
             "customer_name": customer_name,
             "total_cents": total_cents,
+            "is_scheduled_booking": is_scheduled_booking,
         }),
     )
     .await;
 
+    let push_url = if is_scheduled_booking {
+        "/owner/orders/booking"
+    } else {
+        "/owner/orders"
+    };
     push.notify_staff(
         pool.get_ref(),
-        "Bukti Pembayaran Masuk",
+        if is_scheduled_booking {
+            "Bukti Pembayaran Booking Masuk"
+        } else {
+            "Bukti Pembayaran Masuk"
+        },
         "Pelanggan telah mengirim bukti pembayaran QRIS. Silakan verifikasi.",
-        "/owner/orders",
+        push_url,
         &format!("proof-{order_id}"),
     )
     .await;
@@ -1597,6 +1954,212 @@ fn default_reason_label(kind: &str, reason: &str) -> &'static str {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct RefundOrderCheckRow {
+    total_cents: i32,
+    status: String,
+    payment_status: String,
+    source: String,
+    queue_number: i32,
+    customer_name: String,
+    cancel_reason: Option<String>,
+    eta_at: Option<DateTime<Utc>>,
+    prep_minutes: i32,
+    created_at: DateTime<Utc>,
+    done_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    is_scheduled_booking: bool,
+    scheduled_pickup_at: Option<DateTime<Utc>>,
+    booking_ready_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CustomerRefundEligibility {
+    ConfirmTimeout,
+    LatePrep,
+}
+
+fn evaluate_customer_refund_eligibility(row: &RefundOrderCheckRow) -> Result<CustomerRefundEligibility, AppError> {
+    let is_confirm_timeout = !row.is_scheduled_booking
+        && row.source == "qr"
+        && row.status == "cancelled"
+        && row.payment_status == "claimed"
+        && row
+            .cancel_reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Melewati batas waktu konfirmasi");
+
+    if is_confirm_timeout {
+        return Ok(CustomerRefundEligibility::ConfirmTimeout);
+    }
+
+    if row.payment_status == "paid" && (row.status == "cooking" || row.status == "done") {
+        if row.is_scheduled_booking {
+            if let Some(scheduled_at) = row.scheduled_pickup_at {
+                let check_at = row.booking_ready_at.unwrap_or_else(Utc::now);
+                if check_at > scheduled_at {
+                    return Ok(CustomerRefundEligibility::LatePrep);
+                }
+            }
+        } else {
+            let deadline = row
+                .eta_at
+                .unwrap_or_else(|| row.created_at + Duration::minutes(row.prep_minutes as i64));
+            let check_at = if row.status == "done" {
+                row.done_at.unwrap_or(row.updated_at)
+            } else {
+                Utc::now()
+            };
+            if check_at > deadline {
+                return Ok(CustomerRefundEligibility::LatePrep);
+            }
+        }
+    }
+
+    Err(AppError::Unprocessable(
+        "Pengajuan refund hanya berlaku apabila waktu penyiapan pesanan melewati batas estimasi waktu atau bukti pembayaran tidak divalidasi Kedai dalam rentang waktu yang ditetapkan.".into(),
+        "REFUND_NOT_ELIGIBLE",
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CustomerRefundRequestBody {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Customer-initiated WhatsApp refund request (eligible only for confirm_timeout or late preparation).
+#[post("/orders/{id}/refund-request")]
+pub async fn request_customer_refund(
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
+    path: web::Path<Uuid>,
+    body: Option<web::Json<CustomerRefundRequestBody>>,
+) -> Result<HttpResponse, AppError> {
+    let _requested_reason = body.as_ref().and_then(|b| b.reason.as_deref());
+    let order_id = path.into_inner();
+    let _ = expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), push.get_ref(), order_id).await;
+
+    let mut tx = pool.begin().await?;
+
+    let row = sqlx::query_as::<_, RefundOrderCheckRow>(
+        "SELECT total_cents, status::text AS status, payment_status::text AS payment_status,
+                source::text AS source, queue_number, customer_name, cancel_reason,
+                eta_at, prep_minutes, created_at, done_at, updated_at,
+                is_scheduled_booking, scheduled_pickup_at, booking_ready_at
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    let existing: Option<(Uuid, String, i32, String)> = sqlx::query_as(
+        "SELECT id, status::text, amount_cents, reason
+         FROM disputes
+         WHERE order_id = $1
+           AND type = 'refund'
+           AND status IN ('open', 'reviewing', 'approved', 'resolved')
+         ORDER BY created_at DESC
+         LIMIT 1",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((eid, est, eamt, ereason)) = existing {
+        if est == "resolved" {
+            return Err(AppError::Conflict(
+                "Pengajuan refund untuk pesanan ini sudah diselesaikan".into(),
+            ));
+        }
+        tx.commit().await?;
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "id": eid,
+            "status": est,
+            "amount_cents": eamt,
+            "reason": ereason,
+            "already_exists": true,
+        })));
+    }
+
+    let eligibility = evaluate_customer_refund_eligibility(&row)?;
+    let (reason_key, reason_label, description) = match eligibility {
+        CustomerRefundEligibility::ConfirmTimeout => (
+            "confirm_timeout",
+            "Bukti pembayaran tidak divalidasi tepat waktu",
+            "Pelanggan mengajukan refund via WhatsApp karena bukti pembayaran tidak divalidasi Kedai dalam batas waktu konfirmasi.",
+        ),
+        CustomerRefundEligibility::LatePrep => (
+            "late",
+            "Pesanan melewati estimasi waktu",
+            "Pelanggan mengajukan refund via WhatsApp karena waktu penyiapan pesanan melewati batas estimasi waktu.",
+        ),
+    };
+
+    let dispute_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO disputes (
+            id, order_id, type, status, amount_cents, refund_amount_cents,
+            reason, reason_label, description, photo_keys
+        ) VALUES (
+            $1, $2, 'refund', 'open', $3, $3,
+            $4, $5, $6, '[]'::jsonb
+        )
+        "#,
+    )
+    .bind(dispute_id)
+    .bind(order_id)
+    .bind(row.total_cents)
+    .bind(reason_key)
+    .bind(reason_label)
+    .bind(description)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    hub.publish(
+        "dispute.updated",
+        serde_json::json!({
+            "dispute_id": dispute_id,
+            "order_id": order_id,
+            "type": "refund",
+            "status": "open",
+            "amount_cents": row.total_cents,
+            "queue_number": row.queue_number,
+            "customer_name": &row.customer_name,
+            "reason": reason_key,
+        }),
+    )
+    .await;
+
+    push.notify_staff(
+        pool.get_ref(),
+        "Pengajuan Refund Baru",
+        &format!(
+            "Antrean #{:02} ({}) mengajukan refund Rp{} via WhatsApp.",
+            row.queue_number, row.customer_name, row.total_cents
+        ),
+        "/owner/disputes",
+        &format!("dispute-{dispute_id}"),
+    )
+    .await;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "id": dispute_id,
+        "status": "open",
+        "amount_cents": row.total_cents,
+        "reason": reason_key,
+        "already_exists": false,
+    })))
+}
+
 #[post("/orders/{id}/disputes")]
 pub async fn create_dispute(
     pool: web::Data<PgPool>,
@@ -1643,13 +2206,21 @@ pub async fn create_dispute(
         }
     }
 
-    let order_row = sqlx::query_as::<_, (i32, String, i32, String)>(
-        "SELECT total_cents, payment_status::text, queue_number, customer_name FROM orders WHERE id = $1",
+    let order_row = sqlx::query_as::<_, RefundOrderCheckRow>(
+        "SELECT total_cents, status::text AS status, payment_status::text AS payment_status,
+                source::text AS source, queue_number, customer_name, cancel_reason,
+                eta_at, prep_minutes, created_at, done_at, updated_at,
+                is_scheduled_booking, scheduled_pickup_at, booking_ready_at
+         FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(pool.get_ref())
     .await?
     .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    if body.kind == "refund" {
+        evaluate_customer_refund_eligibility(&order_row)?;
+    }
 
     // Check duplicate active dispute of the same type
     let blocked: bool = sqlx::query_scalar(
@@ -1672,7 +2243,7 @@ pub async fn create_dispute(
     }
 
     // Whole-order refund only
-    let amount_cents = if body.kind == "refund" { order_row.0 } else { 0 };
+    let amount_cents = if body.kind == "refund" { order_row.total_cents } else { 0 };
     let reason = if body.reason.trim().is_empty() {
         "other".to_string()
     } else {
@@ -1719,8 +2290,8 @@ pub async fn create_dispute(
             "type": &body.kind,
             "status": "open",
             "amount_cents": amount_cents,
-            "queue_number": order_row.2,
-            "customer_name": &order_row.3,
+            "queue_number": order_row.queue_number,
+            "customer_name": &order_row.customer_name,
         }),
     )
     .await;
@@ -1733,12 +2304,12 @@ pub async fn create_dispute(
     let push_body = if body.kind == "refund" {
         format!(
             "Antrean #{:02} ({}) mengajukan refund Rp{}",
-            order_row.2, order_row.3, amount_cents
+            order_row.queue_number, order_row.customer_name, amount_cents
         )
     } else {
         format!(
             "Antrean #{:02} ({}) — {}",
-            order_row.2, order_row.3, reason_label
+            order_row.queue_number, order_row.customer_name, reason_label
         )
     };
     push.notify_staff(
@@ -1885,5 +2456,129 @@ mod tests {
         assert_eq!(owner_net_revenue_cents(31_500, 1_500, 0), 30_000);
         assert_eq!(owner_net_revenue_cents(30_000, 0, 0), 30_000);
         assert_eq!(owner_net_revenue_cents(31_500, 1_500, 31_500), 0);
+    }
+
+    fn sample_refund_row(
+        status: &str,
+        payment_status: &str,
+        cancel_reason: Option<&str>,
+        eta_offset_mins: Option<i64>,
+        done_offset_mins: Option<i64>,
+        updated_offset_mins: i64,
+    ) -> RefundOrderCheckRow {
+        let now = Utc::now();
+        RefundOrderCheckRow {
+            total_cents: 15_500,
+            status: status.to_string(),
+            payment_status: payment_status.to_string(),
+            source: "qr".to_string(),
+            queue_number: 1,
+            customer_name: "Budi".to_string(),
+            cancel_reason: cancel_reason.map(str::to_string),
+            eta_at: eta_offset_mins.map(|m| now + Duration::minutes(m)),
+            prep_minutes: 15,
+            created_at: now - Duration::minutes(30),
+            done_at: done_offset_mins.map(|m| now + Duration::minutes(m)),
+            updated_at: now + Duration::minutes(updated_offset_mins),
+            is_scheduled_booking: false,
+            scheduled_pickup_at: None,
+            booking_ready_at: None,
+        }
+    }
+
+    #[test]
+    fn booking_refund_eligibility_uses_scheduled_pickup_and_booking_ready() {
+        let now = Utc::now();
+        // Booking ready before scheduled pickup (even if picked up later) is NOT late
+        let ready_on_time = RefundOrderCheckRow {
+            is_scheduled_booking: true,
+            scheduled_pickup_at: Some(now - Duration::minutes(5)),
+            booking_ready_at: Some(now - Duration::minutes(10)),
+            ..sample_refund_row("done", "paid", None, None, Some(30), 30)
+        };
+        assert!(evaluate_customer_refund_eligibility(&ready_on_time).is_err());
+
+        // Booking still cooking past scheduled pickup without booking_ready_at IS late
+        let cooking_late = RefundOrderCheckRow {
+            is_scheduled_booking: true,
+            scheduled_pickup_at: Some(now - Duration::minutes(2)),
+            booking_ready_at: None,
+            ..sample_refund_row("cooking", "paid", None, None, None, 0)
+        };
+        assert_eq!(
+            evaluate_customer_refund_eligibility(&cooking_late).unwrap(),
+            CustomerRefundEligibility::LatePrep
+        );
+
+        // Booking confirm timeout is exempt (store verifies later before pickup)
+        let booking_timeout = RefundOrderCheckRow {
+            is_scheduled_booking: true,
+            scheduled_pickup_at: Some(now + Duration::hours(3)),
+            booking_ready_at: None,
+            ..sample_refund_row(
+                "cancelled",
+                "claimed",
+                Some("Melewati batas waktu konfirmasi"),
+                None,
+                None,
+                0,
+            )
+        };
+        assert!(evaluate_customer_refund_eligibility(&booking_timeout).is_err());
+    }
+
+    #[test]
+    fn refund_eligibility_allows_confirm_timeout_and_late_only() {
+        let timeout_row = sample_refund_row(
+            "cancelled",
+            "claimed",
+            Some("Melewati batas waktu konfirmasi pembayaran kasir (10 menit)"),
+            None,
+            None,
+            0,
+        );
+        assert_eq!(
+            evaluate_customer_refund_eligibility(&timeout_row).unwrap(),
+            CustomerRefundEligibility::ConfirmTimeout
+        );
+
+        let unpaid_row = sample_refund_row(
+            "cancelled",
+            "unpaid",
+            Some("Melewati batas waktu pembayaran"),
+            None,
+            None,
+            0,
+        );
+        assert!(evaluate_customer_refund_eligibility(&unpaid_row).is_err());
+
+        let rejected_row = sample_refund_row(
+            "cancelled",
+            "rejected",
+            Some("Bukti palsu"),
+            None,
+            None,
+            0,
+        );
+        assert!(evaluate_customer_refund_eligibility(&rejected_row).is_err());
+
+        let cooking_on_time = sample_refund_row("cooking", "paid", None, Some(5), None, 0);
+        assert!(evaluate_customer_refund_eligibility(&cooking_on_time).is_err());
+
+        let cooking_late = sample_refund_row("cooking", "paid", None, Some(-2), None, 0);
+        assert_eq!(
+            evaluate_customer_refund_eligibility(&cooking_late).unwrap(),
+            CustomerRefundEligibility::LatePrep
+        );
+
+        // Finished on time (`done_at < eta_at`), even though `updated_at` was bumped later
+        let done_on_time = sample_refund_row("done", "paid", None, Some(5), Some(1), 20);
+        assert!(evaluate_customer_refund_eligibility(&done_on_time).is_err());
+
+        let done_late = sample_refund_row("done", "paid", None, Some(5), Some(10), 10);
+        assert_eq!(
+            evaluate_customer_refund_eligibility(&done_late).unwrap(),
+            CustomerRefundEligibility::LatePrep
+        );
     }
 }
