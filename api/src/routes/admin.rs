@@ -1,7 +1,8 @@
 use crate::error::AppError;
 use crate::routes::orders::{
-    build_order_dto, calculate_platform_fee_cents, insert_order_tx, is_store_open_tx,
-    owner_net_revenue_cents, restore_order_stock_tx, OrderDto, OrderLineInput, UploadUrlReq,
+    build_order_dto, build_order_dtos_batch, calculate_platform_fee_cents, insert_order_tx,
+    is_store_open_tx, owner_net_revenue_cents, restore_order_stock_tx, OrderDto, OrderLineInput,
+    UploadUrlReq,
 };
 use crate::routes::public::{BusinessHourDto, CategoryRef};
 use crate::services::auth::AuthUser;
@@ -705,9 +706,20 @@ pub async fn list_admin_orders(
 
     let rows: Vec<(Uuid, i32, bool, i32)> = data_qb.build_query_as().fetch_all(pool.get_ref()).await?;
 
-    let mut items = Vec::with_capacity(rows.len());
-    for (order_id, refund_amount_cents, eta_adjusted, hpp_cents) in rows {
-        let order = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    let order_ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    let order_dtos = build_order_dtos_batch(pool.get_ref(), Some(&r2), &order_ids).await?;
+    let mut meta_map: HashMap<Uuid, (i32, bool, i32)> = rows
+        .into_iter()
+        .map(|(id, refund_amount_cents, eta_adjusted, hpp_cents)| {
+            (id, (refund_amount_cents, eta_adjusted, hpp_cents))
+        })
+        .collect();
+
+    let mut items = Vec::with_capacity(order_dtos.len());
+    for order in order_dtos {
+        let Some((refund_amount_cents, eta_adjusted, hpp_cents)) = meta_map.remove(&order.id) else {
+            continue;
+        };
         let profit_cents =
             owner_net_revenue_cents(order.total_cents, order.platform_fee_cents, refund_amount_cents)
                 - hpp_cents;

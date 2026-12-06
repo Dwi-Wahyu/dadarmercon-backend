@@ -192,11 +192,17 @@ async fn resolve_photo_urls(
     urls
 }
 
-pub async fn build_order_dto(
+/// Batch-loads full OrderDto records in up to 5 queries (orders, lines, addons, disputes, reviews)
+/// preserving the input `order_ids` order to avoid N+1 query cascades on admin order listings.
+pub async fn build_order_dtos_batch(
     pool: &PgPool,
     r2: Option<&R2Service>,
-    order_id: Uuid,
-) -> Result<OrderDto, AppError> {
+    order_ids: &[Uuid],
+) -> Result<Vec<OrderDto>, AppError> {
+    if order_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
     #[derive(sqlx::FromRow)]
     struct OrderRow {
         id: Uuid,
@@ -231,7 +237,7 @@ pub async fn build_order_dto(
         updated_at: chrono::DateTime<Utc>,
     }
 
-    let row = sqlx::query_as::<_, OrderRow>(
+    let order_rows = sqlx::query_as::<_, OrderRow>(
         r#"
         SELECT o.id, o.queue_number, o.ref AS ref_code, o.customer_name, o.table_id, o.fulfillment::text AS fulfillment, o.note,
                o.subtotal_cents, o.platform_fee_cents, o.total_cents,
@@ -244,47 +250,55 @@ pub async fn build_order_dto(
                o.created_at, o.updated_at
         FROM orders o
         LEFT JOIN browser_suspends bs ON bs.browser_id = o.browser_id
-        WHERE o.id = $1
+        WHERE o.id = ANY($1)
         "#,
     )
-    .bind(order_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
-
-    let line_rows = sqlx::query_as::<_, (Uuid, String, String, i32, i32)>(
-        "SELECT id, variant_key, name, price_cents, qty FROM order_lines WHERE order_id = $1 ORDER BY created_at",
-    )
-    .bind(order_id)
+    .bind(order_ids)
     .fetch_all(pool)
     .await?;
 
-    let mut lines = Vec::with_capacity(line_rows.len());
-    for (lid, vkey, name, price, qty) in line_rows {
-        let addon_rows = sqlx::query_as::<_, (String, i32)>(
-            "SELECT addon_name, addon_price_cents FROM order_line_addons WHERE order_line_id = $1",
+    let mut row_map: HashMap<Uuid, OrderRow> = order_rows.into_iter().map(|r| (r.id, r)).collect();
+    if row_map.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let line_rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, i32, i32)>(
+        "SELECT id, order_id, variant_key, name, price_cents, qty
+         FROM order_lines WHERE order_id = ANY($1) ORDER BY created_at",
+    )
+    .bind(order_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let line_ids: Vec<Uuid> = line_rows.iter().map(|l| l.0).collect();
+    let mut addons_by_line: HashMap<Uuid, Vec<OrderAddonDto>> = HashMap::new();
+    if !line_ids.is_empty() {
+        let addon_rows = sqlx::query_as::<_, (Uuid, String, i32)>(
+            "SELECT order_line_id, addon_name, addon_price_cents
+             FROM order_line_addons WHERE order_line_id = ANY($1)",
         )
-        .bind(lid)
+        .bind(&line_ids)
         .fetch_all(pool)
         .await?;
+        for (lid, name, price_cents) in addon_rows {
+            addons_by_line
+                .entry(lid)
+                .or_default()
+                .push(OrderAddonDto { name, price_cents });
+        }
+    }
 
-        lines.push(OrderLineDto {
+    let mut lines_by_order: HashMap<Uuid, Vec<OrderLineDto>> = HashMap::new();
+    for (lid, oid, vkey, name, price, qty) in line_rows {
+        lines_by_order.entry(oid).or_default().push(OrderLineDto {
             id: lid,
             variant_key: vkey,
             name,
             price_cents: price,
             qty,
-            addons: addon_rows
-                .into_iter()
-                .map(|(name, price_cents)| OrderAddonDto { name, price_cents })
-                .collect(),
+            addons: addons_by_line.remove(&lid).unwrap_or_default(),
         });
     }
-
-    let proof_url = match (r2, row.proof_object_key.as_deref()) {
-        (Some(r2_svc), Some(key)) => r2_svc.presign_get(key).await.ok(),
-        _ => None,
-    };
 
     #[derive(sqlx::FromRow)]
     struct DisputeRow {
@@ -316,40 +330,44 @@ pub async fn build_order_dto(
                refund_amount_cents, resolution_note, reviewed_at, resolved_at,
                sent_at, received_at, received_auto, created_at, updated_at
         FROM disputes
-        WHERE order_id = $1
+        WHERE order_id = ANY($1)
         ORDER BY created_at DESC
         "#,
     )
-    .bind(order_id)
+    .bind(order_ids)
     .fetch_all(pool)
     .await?;
 
-    let mut disputes = Vec::with_capacity(d_rows.len());
+    let mut disputes_by_order: HashMap<Uuid, Vec<OrderDisputeDto>> = HashMap::new();
     for d in d_rows {
         let photo_urls = resolve_photo_urls(r2, d.proof_object_key.as_deref(), &d.photo_keys).await;
-        disputes.push(OrderDisputeDto {
-            id: d.id,
-            order_id: d.order_id,
-            kind: d.kind,
-            status: d.status,
-            amount_cents: d.amount_cents,
-            reason: d.reason,
-            reason_label: d.reason_label,
-            description: d.description,
-            photo_urls,
-            refund_amount_cents: d.refund_amount_cents,
-            resolution_note: d.resolution_note,
-            reviewed_at: d.reviewed_at.map(|t| t.timestamp_millis()),
-            resolved_at: d.resolved_at.map(|t| t.timestamp_millis()),
-            sent_at: d.sent_at.map(|t| t.timestamp_millis()),
-            received_at: d.received_at.map(|t| t.timestamp_millis()),
-            received_auto: d.received_auto,
-            created_at: d.created_at.timestamp_millis(),
-            updated_at: d.updated_at.timestamp_millis(),
-        });
+        disputes_by_order
+            .entry(d.order_id)
+            .or_default()
+            .push(OrderDisputeDto {
+                id: d.id,
+                order_id: d.order_id,
+                kind: d.kind,
+                status: d.status,
+                amount_cents: d.amount_cents,
+                reason: d.reason,
+                reason_label: d.reason_label,
+                description: d.description,
+                photo_urls,
+                refund_amount_cents: d.refund_amount_cents,
+                resolution_note: d.resolution_note,
+                reviewed_at: d.reviewed_at.map(|t| t.timestamp_millis()),
+                resolved_at: d.resolved_at.map(|t| t.timestamp_millis()),
+                sent_at: d.sent_at.map(|t| t.timestamp_millis()),
+                received_at: d.received_at.map(|t| t.timestamp_millis()),
+                received_auto: d.received_auto,
+                created_at: d.created_at.timestamp_millis(),
+                updated_at: d.updated_at.timestamp_millis(),
+            });
     }
 
     type RevRow = (
+        Uuid,
         Uuid,
         i32,
         String,
@@ -360,67 +378,96 @@ pub async fn build_order_dto(
         Option<chrono::DateTime<Utc>>,
         chrono::DateTime<Utc>,
     );
-    let rev_row = sqlx::query_as::<_, RevRow>(
-        "SELECT id, rating, comment, menu_ratings, status, featured, reply, replied_at, created_at
-         FROM reviews WHERE order_id = $1",
+    let rev_rows = sqlx::query_as::<_, RevRow>(
+        "SELECT order_id, id, rating, comment, menu_ratings, status, featured, reply, replied_at, created_at
+         FROM reviews WHERE order_id = ANY($1)",
     )
-    .bind(order_id)
-    .fetch_optional(pool)
+    .bind(order_ids)
+    .fetch_all(pool)
     .await?;
 
-    let review = rev_row.map(|r| OrderReviewDto {
-        id: r.0,
-        rating: r.1,
-        comment: r.2,
-        menu_ratings: r.3,
-        status: r.4,
-        featured: r.5,
-        reply: r.6,
-        replied_at: r.7.map(|t| t.timestamp_millis()),
-        created_at: r.8.timestamp_millis(),
-    });
+    let mut reviews_by_order: HashMap<Uuid, OrderReviewDto> = HashMap::with_capacity(rev_rows.len());
+    for r in rev_rows {
+        reviews_by_order.insert(
+            r.0,
+            OrderReviewDto {
+                id: r.1,
+                rating: r.2,
+                comment: r.3,
+                menu_ratings: r.4,
+                status: r.5,
+                featured: r.6,
+                reply: r.7,
+                replied_at: r.8.map(|t| t.timestamp_millis()),
+                created_at: r.9.timestamp_millis(),
+            },
+        );
+    }
 
-    let subtotal_cents = if row.subtotal_cents == 0 && row.total_cents > row.platform_fee_cents {
-        row.total_cents - row.platform_fee_cents
-    } else {
-        row.subtotal_cents
-    };
+    let mut out = Vec::with_capacity(order_ids.len());
+    for oid in order_ids {
+        let Some(row) = row_map.remove(oid) else {
+            continue;
+        };
+        let proof_url = match (r2, row.proof_object_key.as_deref()) {
+            (Some(r2_svc), Some(key)) => r2_svc.presign_get(key).await.ok(),
+            _ => None,
+        };
+        let subtotal_cents = if row.subtotal_cents == 0 && row.total_cents > row.platform_fee_cents {
+            row.total_cents - row.platform_fee_cents
+        } else {
+            row.subtotal_cents
+        };
+        out.push(OrderDto {
+            id: row.id,
+            queue_number: row.queue_number,
+            ref_code: row.ref_code,
+            customer_name: row.customer_name,
+            table_id: row.table_id,
+            fulfillment: row.fulfillment,
+            note: row.note,
+            subtotal_cents,
+            platform_fee_cents: row.platform_fee_cents,
+            total_cents: row.total_cents,
+            status: row.status,
+            payment_status: row.payment_status,
+            pay_method: row.pay_method,
+            source: row.source,
+            profit_mode: row.profit_mode,
+            qris_payload: row.qris_payload,
+            pay_by: row.pay_by.timestamp_millis(),
+            eta_at: row.eta_at.map(|d| d.timestamp_millis()),
+            proof_at: row.proof_at.map(|d| d.timestamp_millis()),
+            proof_url,
+            proof_reject_reason: row.proof_reject_reason,
+            proof_rejection_count: row.proof_rejection_count,
+            customer_rejection_count: row.customer_rejection_count,
+            cancel_reason: row.cancel_reason,
+            cash_received_cents: row.cash_received_cents,
+            cash_change_cents: row.cash_change_cents,
+            refund_amount_cents: row.refund_amount_cents,
+            stock_restored: row.stock_restored,
+            lines: lines_by_order.remove(&row.id).unwrap_or_default(),
+            disputes: disputes_by_order.remove(&row.id).unwrap_or_default(),
+            review: reviews_by_order.remove(&row.id),
+            created_at: row.created_at.timestamp_millis(),
+            updated_at: row.updated_at.timestamp_millis(),
+        });
+    }
 
-    Ok(OrderDto {
-        id: row.id,
-        queue_number: row.queue_number,
-        ref_code: row.ref_code,
-        customer_name: row.customer_name,
-        table_id: row.table_id,
-        fulfillment: row.fulfillment,
-        note: row.note,
-        subtotal_cents,
-        platform_fee_cents: row.platform_fee_cents,
-        total_cents: row.total_cents,
-        status: row.status,
-        payment_status: row.payment_status,
-        pay_method: row.pay_method,
-        source: row.source,
-        profit_mode: row.profit_mode,
-        qris_payload: row.qris_payload,
-        pay_by: row.pay_by.timestamp_millis(),
-        eta_at: row.eta_at.map(|d| d.timestamp_millis()),
-        proof_at: row.proof_at.map(|d| d.timestamp_millis()),
-        proof_url,
-        proof_reject_reason: row.proof_reject_reason,
-        proof_rejection_count: row.proof_rejection_count,
-        customer_rejection_count: row.customer_rejection_count,
-        cancel_reason: row.cancel_reason,
-        cash_received_cents: row.cash_received_cents,
-        cash_change_cents: row.cash_change_cents,
-        refund_amount_cents: row.refund_amount_cents,
-        stock_restored: row.stock_restored,
-        lines,
-        disputes,
-        review,
-        created_at: row.created_at.timestamp_millis(),
-        updated_at: row.updated_at.timestamp_millis(),
-    })
+    Ok(out)
+}
+
+pub async fn build_order_dto(
+    pool: &PgPool,
+    r2: Option<&R2Service>,
+    order_id: Uuid,
+) -> Result<OrderDto, AppError> {
+    build_order_dtos_batch(pool, r2, &[order_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))
 }
 
 /// Restores previously deducted stock for a cancelled/expired/refunded order (idempotent via stock_restored flag).
