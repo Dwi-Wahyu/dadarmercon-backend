@@ -17,10 +17,26 @@ else
   BACKEND_DIR="$(cd -P "${SCRIPT_DIR}/../backend" && pwd)"
 fi
 
+TARGET_ENV="${1:-production}"
 VPS_HOST="${VPS_HOST:-dadarmerconvps}"
-REMOTE_DIR="/home/dadarmerconvps/apps/api"
-ENV_FILE="/home/dadarmerconvps/env/api.env"
-SERVICE_NAME="dadarmercon-api"
+case "${TARGET_ENV}" in
+  production)
+    REMOTE_DIR="/home/dadarmerconvps/apps/api"
+    ENV_FILE="/home/dadarmerconvps/env/api.env"
+    SERVICE_NAME="dadarmercon-api"
+    HEALTH_PORT="8080"
+    ;;
+  staging)
+    REMOTE_DIR="/home/dadarmerconvps/apps/api-staging"
+    ENV_FILE="/home/dadarmerconvps/env/api-staging.env"
+    SERVICE_NAME="dadarmercon-api-staging"
+    HEALTH_PORT="8081"
+    ;;
+  *)
+    echo "❌ Target environment tidak dikenal: '${TARGET_ENV}' (gunakan 'production' atau 'staging')."
+    exit 1
+    ;;
+esac
 TARGET="x86_64-unknown-linux-musl"
 RELEASE_ID="local-$(date +%Y%m%d%H%M%S)"
 RELEASE_DIR="${REMOTE_DIR}/releases/${RELEASE_ID}"
@@ -51,14 +67,15 @@ ssh "${VPS_HOST}" "mkdir -p '${REMOTE_DIR}/shared/uploads' '${RELEASE_DIR}/migra
 rsync -az "${BIN_PATH}" "${VPS_HOST}:${RELEASE_DIR}/api.new"
 rsync -az --delete migrations/ "${VPS_HOST}:${RELEASE_DIR}/migrations/"
 
-echo "🔄 [DadarMercon API] Switching current symlink atomically, running DB migrate+seed, & restarting ${SERVICE_NAME}..."
-ssh "${VPS_HOST}" "bash -s" -- "${REMOTE_DIR}" "${RELEASE_DIR}" "${RELEASE_ID}" "${SERVICE_NAME}" "${ENV_FILE}" <<'EOF'
+echo "🔄 [DadarMercon API:${TARGET_ENV}] Switching current symlink atomically, running DB migrate+seed, & restarting ${SERVICE_NAME}..."
+ssh "${VPS_HOST}" "bash -s" -- "${REMOTE_DIR}" "${RELEASE_DIR}" "${RELEASE_ID}" "${SERVICE_NAME}" "${ENV_FILE}" "${HEALTH_PORT}" <<'EOF'
 set -euo pipefail
 BASE="$1"
 REL="$2"
 REL_ID="$3"
 SVC="$4"
 ENV_FILE="$5"
+HEALTH_PORT="$6"
 PREV="$(readlink -f "${BASE}/current" 2>/dev/null || true)"
 
 mv "${REL}/api.new" "${REL}/api"
@@ -75,7 +92,7 @@ sudo systemctl restart "${SVC}"
 
 OK=0
 for _ in $(seq 1 15); do
-  if curl -sf "http://127.0.0.1:8080/api/health" >/dev/null; then
+  if curl -sf "http://127.0.0.1:${HEALTH_PORT}/api/health" >/dev/null; then
     OK=1
     break
   fi

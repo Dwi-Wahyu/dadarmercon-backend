@@ -4,10 +4,11 @@ on:
   push:
     branches:
       - main
+      - staging
   workflow_dispatch:
 
 concurrency:
-  group: deploy-dadarmercon-backend
+  group: deploy-dadarmercon-backend-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -43,7 +44,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --workspace --lib
+        run: cargo test --workspace
 
       - name: Build static Linux musl binary
         env:
@@ -83,6 +84,7 @@ jobs:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           RELEASE_SHA: ${{ github.sha }}
+          BRANCH_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -95,20 +97,33 @@ jobs:
           fi
           chmod 644 ~/.ssh/known_hosts
 
+          if [ "${BRANCH_NAME}" = "staging" ]; then
+            BASE="/home/${VPS_USER}/apps/api-staging"
+            ENV_FILE="/home/${VPS_USER}/env/api-staging.env"
+            SVC="dadarmercon-api-staging"
+            HEALTH_PORT="8081"
+          else
+            BASE="/home/${VPS_USER}/apps/api"
+            ENV_FILE="/home/${VPS_USER}/env/api.env"
+            SVC="dadarmercon-api"
+            HEALTH_PORT="8080"
+          fi
+
           SSH_OPTS="-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes"
-          BASE="/home/${VPS_USER}/apps/api"
           REL="${BASE}/releases/${RELEASE_SHA}"
 
           ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "mkdir -p '${BASE}/shared/uploads' '${REL}/migrations'"
           rsync -az -e "ssh ${SSH_OPTS}" "target/x86_64-unknown-linux-musl/release/api" "${VPS_USER}@${VPS_HOST}:${REL}/api.new"
           rsync -az --delete -e "ssh ${SSH_OPTS}" "migrations/" "${VPS_USER}@${VPS_HOST}:${REL}/migrations/"
 
-          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "bash -s" -- "${BASE}" "${REL}" "${RELEASE_SHA}" "/home/${VPS_USER}/env/api.env" <<'EOF'
+          ssh ${SSH_OPTS} "${VPS_USER}@${VPS_HOST}" "bash -s" -- "${BASE}" "${REL}" "${RELEASE_SHA}" "${ENV_FILE}" "${SVC}" "${HEALTH_PORT}" <<'EOF'
           set -euo pipefail
           BASE="$1"
           REL="$2"
           RELEASE_SHA="$3"
           ENV_FILE="$4"
+          SVC="$5"
+          HEALTH_PORT="$6"
           PREV="$(readlink -f "${BASE}/current" 2>/dev/null || true)"
 
           mv "${REL}/api.new" "${REL}/api"
@@ -120,11 +135,11 @@ jobs:
           fi
 
           ln -sfn "${REL}" "${BASE}/current"
-          sudo systemctl restart dadarmercon-api
+          sudo systemctl restart "${SVC}"
 
           OK=0
           for _ in $(seq 1 15); do
-            if curl -sf "http://127.0.0.1:8080/api/health" >/dev/null; then
+            if curl -sf "http://127.0.0.1:${HEALTH_PORT}/api/health" >/dev/null; then
               OK=1
               break
             fi
@@ -135,14 +150,14 @@ jobs:
             echo "❌ API health check failed after restart! Rolling back..."
             if [ -n "$PREV" ] && [ -d "$PREV" ] && [ "$PREV" != "$REL" ]; then
               ln -sfn "$PREV" "${BASE}/current"
-              sudo systemctl restart dadarmercon-api || true
+              sudo systemctl restart "${SVC}" || true
             fi
             exit 1
           fi
 
           cd "${BASE}/releases"
           (ls -1dt */ 2>/dev/null | grep -v "^${RELEASE_SHA}/$" || true) | tail -n +3 | xargs -r rm -rf
-          echo "✅ dadarmercon-api deployed (${RELEASE_SHA}) and healthy."
+          echo "✅ ${SVC} deployed (${RELEASE_SHA}) and healthy."
           EOF
 
       - name: Cleanup SSH key

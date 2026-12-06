@@ -159,7 +159,9 @@ mod tests {
         AppConfig {
             bind_addr: "127.0.0.1:8080".into(),
             database_url: "postgres://localhost/test".into(),
+            db_max_connections: 16,
             redis_url: "redis://127.0.0.1:6379".into(),
+            redis_channel: "dadarmercon:events".into(),
             jwt_secret: "test-secret-key-at-least-32-chars-long".into(),
             jwt_expires_secs: 3600,
             r2_endpoint: String::new(),
@@ -167,6 +169,7 @@ mod tests {
             r2_secret_access_key: String::new(),
             r2_bucket_name: "test".into(),
             r2_public_url: String::new(),
+            r2_key_prefix: String::new(),
             vapid_public_key: String::new(),
             vapid_private_key: String::new(),
             vapid_subject: "mailto:test@example.com".into(),

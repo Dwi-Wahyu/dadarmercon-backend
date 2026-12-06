@@ -5,11 +5,12 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-const REDIS_CHANNEL: &str = "dadarmercon:events";
+const DEFAULT_REDIS_CHANNEL: &str = "dadarmercon:events";
 
 #[derive(Clone)]
 pub struct RealtimeHub {
     redis: redis::Client,
+    channel: String,
     tx: broadcast::Sender<String>,
 }
 
@@ -21,27 +22,34 @@ struct WsEnvelope<'a> {
 }
 
 impl RealtimeHub {
-    pub fn new(redis_url: &str) -> Result<Self, redis::RedisError> {
+    pub fn new(redis_url: &str, channel: &str) -> Result<Self, redis::RedisError> {
         let redis = redis::Client::open(redis_url)?;
         let (tx, _) = broadcast::channel(256);
-        let hub = Self { redis, tx };
+        let trimmed = channel.trim();
+        let channel = if trimmed.is_empty() {
+            DEFAULT_REDIS_CHANNEL.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let hub = Self { redis, channel, tx };
         hub.spawn_redis_subscriber();
         Ok(hub)
     }
 
     fn spawn_redis_subscriber(&self) {
         let client = self.redis.clone();
+        let channel = self.channel.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             loop {
                 match client.get_async_pubsub().await {
                     Ok(mut pubsub) => {
-                        if let Err(e) = pubsub.subscribe(REDIS_CHANNEL).await {
-                            tracing::error!("Redis subscribe error: {e}");
+                        if let Err(e) = pubsub.subscribe(&channel).await {
+                            tracing::error!("Redis subscribe error ({channel}): {e}");
                             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                             continue;
                         }
-                        tracing::info!("Redis Pub/Sub subscribed to {REDIS_CHANNEL}");
+                        tracing::info!("Redis Pub/Sub subscribed to {channel}");
                         let mut stream = pubsub.on_message();
                         while let Some(msg) = stream.next().await {
                             if let Ok(payload) = msg.get_payload::<String>() {
@@ -69,7 +77,7 @@ impl RealtimeHub {
         };
 
         if let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await {
-            let res: Result<(), redis::RedisError> = conn.publish(REDIS_CHANNEL, &json).await;
+            let res: Result<(), redis::RedisError> = conn.publish(&self.channel, &json).await;
             if let Err(e) = res {
                 tracing::warn!("Redis publish failed (fallback local broadcast): {e}");
                 let _ = self.tx.send(json);

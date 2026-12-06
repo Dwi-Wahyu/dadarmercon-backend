@@ -12,6 +12,7 @@ pub struct R2Service {
     client: Option<Client>,
     bucket: String,
     public_url: String,
+    key_prefix: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +106,7 @@ impl R2Service {
         } else {
             cfg.r2_public_url.trim().trim_end_matches('/').to_string()
         };
+        let key_prefix = cfg.r2_key_prefix.trim().trim_matches('/').to_string();
 
         let Some(endpoint) = normalize_endpoint(&cfg.r2_endpoint, &cfg.r2_bucket_name) else {
             tracing::warn!("R2 endpoint not configured or still placeholder — uploads disabled");
@@ -112,6 +114,7 @@ impl R2Service {
                 client: None,
                 bucket: cfg.r2_bucket_name.clone(),
                 public_url,
+                key_prefix,
             };
         };
 
@@ -121,6 +124,7 @@ impl R2Service {
                 client: None,
                 bucket: cfg.r2_bucket_name.clone(),
                 public_url,
+                key_prefix,
             };
         }
 
@@ -144,6 +148,16 @@ impl R2Service {
             client: Some(Client::from_conf(s3_conf)),
             bucket: cfg.r2_bucket_name.clone(),
             public_url,
+            key_prefix,
+        }
+    }
+
+    pub fn prefixed_key(&self, raw_key: &str) -> String {
+        let trimmed = raw_key.trim_start_matches('/');
+        if self.key_prefix.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{}/{}", self.key_prefix, trimmed)
         }
     }
 
@@ -190,7 +204,7 @@ impl R2Service {
             )
         })?;
 
-        let object_key = ctx.build_object_key(&mime);
+        let object_key = self.prefixed_key(&ctx.build_object_key(&mime));
         let ttl = Duration::from_secs(15 * 60);
         let presign_cfg = PresigningConfig::expires_in(ttl)
             .map_err(|e| AppError::Internal(format!("Presign config error: {e}")))?;
@@ -329,7 +343,9 @@ mod tests {
         let mut cfg = AppConfig {
             bind_addr: "127.0.0.1:8080".into(),
             database_url: "postgres://localhost/test".into(),
+            db_max_connections: 16,
             redis_url: "redis://127.0.0.1:6379".into(),
+            redis_channel: "dadarmercon:events".into(),
             jwt_secret: "test".into(),
             jwt_expires_secs: 3600,
             r2_endpoint: "https://<account_id>.r2.cloudflarestorage.com".into(),
@@ -337,6 +353,7 @@ mod tests {
             r2_secret_access_key: "your-secret-key".into(),
             r2_bucket_name: "dadarmercon".into(),
             r2_public_url: "https://pub-xxx.r2.dev".into(),
+            r2_key_prefix: String::new(),
             vapid_public_key: String::new(),
             vapid_private_key: String::new(),
             vapid_subject: "mailto:test@example.com".into(),
@@ -347,6 +364,9 @@ mod tests {
         cfg.r2_endpoint = "https://e58fdd48741b0898546c630c865ba386.r2.cloudflarestorage.com/dadarmercon".into();
         cfg.r2_access_key_id = "real_key".into();
         cfg.r2_secret_access_key = "real_secret".into();
-        assert!(R2Service::new(&cfg).is_configured());
+        cfg.r2_key_prefix = "/staging/".into();
+        let svc = R2Service::new(&cfg);
+        assert!(svc.is_configured());
+        assert_eq!(svc.prefixed_key("proofs/orders/1/a.jpg"), "staging/proofs/orders/1/a.jpg");
     }
 }

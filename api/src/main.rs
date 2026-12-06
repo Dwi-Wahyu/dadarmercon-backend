@@ -30,7 +30,7 @@ async fn main() -> std::io::Result<()> {
     let bind_addr = cfg.bind_addr.clone();
 
     let pool = PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(cfg.db_max_connections)
         .connect(&cfg.database_url)
         .await
         .expect("Failed to connect to PostgreSQL");
@@ -44,7 +44,7 @@ async fn main() -> std::io::Result<()> {
         .await
         .expect("Failed to run ACID seed");
 
-    let hub = services::redis_ws::RealtimeHub::new(&cfg.redis_url)
+    let hub = services::redis_ws::RealtimeHub::new(&cfg.redis_url, &cfg.redis_channel)
         .expect("Failed to create Redis Pub/Sub hub");
     let r2 = services::r2::R2Service::new(&cfg);
     let push = services::push::PushService::new(&cfg);
