@@ -27,19 +27,20 @@ pub enum UploadContext {
 impl UploadContext {
     pub fn allowed_mimes(&self) -> &'static [&'static str] {
         match self {
-            Self::MenuProduct(_) | Self::StoreQris(_) => {
-                &["image/jpeg", "image/png", "image/webp"]
+            Self::MenuProduct(_) => &["image/jpeg", "image/png", "image/webp"],
+            Self::StoreQris(_) | Self::OrderProof(_) | Self::DisputeProof(_) => {
+                &["image/jpeg", "image/png"]
             }
-            Self::OrderProof(_) | Self::DisputeProof(_) => &["image/jpeg", "image/png"],
             Self::BillingProof(_) => &["image/jpeg", "image/png", "application/pdf"],
         }
     }
 
     pub fn max_bytes(&self) -> u64 {
         match self {
-            Self::MenuProduct(_) => 5 * 1024 * 1024,
-            Self::StoreQris(_) => 2 * 1024 * 1024,
-            Self::OrderProof(_) | Self::DisputeProof(_) => 5 * 1024 * 1024,
+            Self::MenuProduct(_)
+            | Self::StoreQris(_)
+            | Self::OrderProof(_)
+            | Self::DisputeProof(_) => 5 * 1024 * 1024,
             Self::BillingProof(_) => 3 * 1024 * 1024,
         }
     }
@@ -298,8 +299,9 @@ mod tests {
         // Store QRIS: jpeg/png/webp up to 2MB
         assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/png", 512 * 1024).is_ok());
         assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/jpeg", 1024).is_ok());
-        assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/webp", 2 * 1024 * 1024).is_ok());
-        assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/png", 2 * 1024 * 1024 + 1).is_err());
+        assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/png", 5 * 1024 * 1024).is_ok());
+        assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/webp", 1024).is_err());
+        assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/png", 5 * 1024 * 1024 + 1).is_err());
 
         // Order & Dispute proofs: jpeg/png up to 5MB
         assert!(R2Service::validate_upload(UploadContext::OrderProof(id), "image/jpeg", 5 * 1024 * 1024).is_ok());

@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::services::cron::{cancel_expired_claimed_orders, reverse_order_commission_tx};
+use crate::services::cron::reverse_order_commission_tx;
 use crate::services::push::PushService;
 use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
@@ -1320,7 +1320,7 @@ pub async fn lookup_order_by_ref(
 async fn expire_order_if_lapsed(
     pool: &PgPool,
     hub: &RealtimeHub,
-    push: &PushService,
+    _push: &PushService,
     order_id: Uuid,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
@@ -1332,6 +1332,7 @@ async fn expire_order_if_lapsed(
              canceled_at = NOW()
          WHERE id = $1
            AND source = 'qr'
+           AND is_scheduled_booking = FALSE
            AND status = 'waiting'
            AND canceled = FALSE
            AND payment_status IN ('unpaid', 'rejected')
@@ -1389,8 +1390,6 @@ async fn expire_order_if_lapsed(
     } else {
         tx.rollback().await?;
     }
-
-    let _ = cancel_expired_claimed_orders(pool, hub, push, Some(order_id)).await;
 
     Ok(())
 }
@@ -1773,8 +1772,8 @@ pub async fn request_proof_upload_url(
     body: web::Json<UploadUrlReq>,
 ) -> Result<HttpResponse, AppError> {
     let order_id = path.into_inner();
-    let row = sqlx::query_as::<_, (String, String, chrono::DateTime<Utc>)>(
-        "SELECT status::text, payment_status::text, pay_by FROM orders WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, String, chrono::DateTime<Utc>, bool)>(
+        "SELECT status::text, payment_status::text, pay_by, is_scheduled_booking FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(pool.get_ref())
@@ -1790,7 +1789,7 @@ pub async fn request_proof_upload_url(
             "PROOF_ALREADY_SUBMITTED",
         ));
     }
-    if row.1 == "unpaid" && row.2 < Utc::now() {
+    if !row.3 && row.1 == "unpaid" && row.2 < Utc::now() {
         return Err(AppError::Unprocessable(
             "Waktu pembayaran telah habis".into(),
             "PAY_WINDOW_EXPIRED",
@@ -1966,6 +1965,7 @@ struct RefundOrderCheckRow {
     eta_at: Option<DateTime<Utc>>,
     prep_minutes: i32,
     created_at: DateTime<Utc>,
+    proof_at: Option<DateTime<Utc>>,
     done_at: Option<DateTime<Utc>>,
     updated_at: DateTime<Utc>,
     is_scheduled_booking: bool,
@@ -1979,8 +1979,11 @@ enum CustomerRefundEligibility {
     LatePrep,
 }
 
-fn evaluate_customer_refund_eligibility(row: &RefundOrderCheckRow) -> Result<CustomerRefundEligibility, AppError> {
-    let is_confirm_timeout = !row.is_scheduled_booking
+fn evaluate_customer_refund_eligibility(
+    row: &RefundOrderCheckRow,
+    confirm_window_minutes: i32,
+) -> Result<CustomerRefundEligibility, AppError> {
+    let is_confirm_timeout_cancelled = !row.is_scheduled_booking
         && row.source == "qr"
         && row.status == "cancelled"
         && row.payment_status == "claimed"
@@ -1990,7 +1993,15 @@ fn evaluate_customer_refund_eligibility(row: &RefundOrderCheckRow) -> Result<Cus
             .unwrap_or("")
             .starts_with("Melewati batas waktu konfirmasi");
 
-    if is_confirm_timeout {
+    let confirm_deadline = row.proof_at.unwrap_or(row.created_at)
+        + Duration::minutes(confirm_window_minutes.clamp(1, 60) as i64);
+    let is_confirm_timeout_pending = !row.is_scheduled_booking
+        && row.source == "qr"
+        && row.status == "waiting"
+        && row.payment_status == "claimed"
+        && Utc::now() >= confirm_deadline;
+
+    if is_confirm_timeout_cancelled || is_confirm_timeout_pending {
         return Ok(CustomerRefundEligibility::ConfirmTimeout);
     }
 
@@ -2047,7 +2058,7 @@ pub async fn request_customer_refund(
     let row = sqlx::query_as::<_, RefundOrderCheckRow>(
         "SELECT total_cents, status::text AS status, payment_status::text AS payment_status,
                 source::text AS source, queue_number, customer_name, cancel_reason,
-                eta_at, prep_minutes, created_at, done_at, updated_at,
+                eta_at, prep_minutes, created_at, proof_at, done_at, updated_at,
                 is_scheduled_booking, scheduled_pickup_at, booking_ready_at
          FROM orders
          WHERE id = $1
@@ -2057,6 +2068,13 @@ pub async fn request_customer_refund(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
+
+    let confirm_window_minutes: i32 =
+        sqlx::query_scalar("SELECT confirm_window_minutes FROM store_config LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(10)
+            .clamp(1, 60);
 
     let existing: Option<(Uuid, String, i32, String)> = sqlx::query_as(
         "SELECT id, status::text, amount_cents, reason
@@ -2087,7 +2105,32 @@ pub async fn request_customer_refund(
         })));
     }
 
-    let eligibility = evaluate_customer_refund_eligibility(&row)?;
+    let eligibility = evaluate_customer_refund_eligibility(&row, confirm_window_minutes)?;
+    let mut cancelled_now = false;
+    let mut stock_restored = false;
+    let cancel_reason_text = format!(
+        "Melewati batas waktu konfirmasi pembayaran kasir ({confirm_window_minutes} menit)"
+    );
+    if eligibility == CustomerRefundEligibility::ConfirmTimeout && row.status == "waiting" {
+        let cancel_res = sqlx::query(
+            "UPDATE orders
+             SET status = 'cancelled',
+                 canceled = TRUE,
+                 cancel_reason = $2,
+                 canceled_at = NOW()
+             WHERE id = $1
+               AND status = 'waiting'
+               AND canceled = FALSE",
+        )
+        .bind(order_id)
+        .bind(&cancel_reason_text)
+        .execute(&mut *tx)
+        .await?;
+        if cancel_res.rows_affected() > 0 {
+            cancelled_now = true;
+            stock_restored = restore_order_stock_tx(&mut tx, order_id).await?;
+        }
+    }
     let (reason_key, reason_label, description) = match eligibility {
         CustomerRefundEligibility::ConfirmTimeout => (
             "confirm_timeout",
@@ -2123,6 +2166,29 @@ pub async fn request_customer_refund(
     .await?;
 
     tx.commit().await?;
+
+    if cancelled_now {
+        hub.publish(
+            "order.cancelled",
+            serde_json::json!({
+                "order_id": order_id,
+                "cancel_reason": &cancel_reason_text,
+            }),
+        )
+        .await;
+        hub.publish(
+            "order.status_changed",
+            serde_json::json!({
+                "order_id": order_id,
+                "status": "cancelled",
+                "updated_at": Utc::now().timestamp_millis(),
+            }),
+        )
+        .await;
+        if stock_restored {
+            hub.publish("stock.updated", serde_json::json!({})).await;
+        }
+    }
 
     hub.publish(
         "dispute.updated",
@@ -2209,7 +2275,7 @@ pub async fn create_dispute(
     let order_row = sqlx::query_as::<_, RefundOrderCheckRow>(
         "SELECT total_cents, status::text AS status, payment_status::text AS payment_status,
                 source::text AS source, queue_number, customer_name, cancel_reason,
-                eta_at, prep_minutes, created_at, done_at, updated_at,
+                eta_at, prep_minutes, created_at, proof_at, done_at, updated_at,
                 is_scheduled_booking, scheduled_pickup_at, booking_ready_at
          FROM orders WHERE id = $1",
     )
@@ -2219,7 +2285,13 @@ pub async fn create_dispute(
     .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
 
     if body.kind == "refund" {
-        evaluate_customer_refund_eligibility(&order_row)?;
+        let confirm_window_minutes: i32 =
+            sqlx::query_scalar("SELECT confirm_window_minutes FROM store_config LIMIT 1")
+                .fetch_optional(pool.get_ref())
+                .await?
+                .unwrap_or(10)
+                .clamp(1, 60);
+        evaluate_customer_refund_eligibility(&order_row, confirm_window_minutes)?;
     }
 
     // Check duplicate active dispute of the same type
@@ -2478,6 +2550,7 @@ mod tests {
             eta_at: eta_offset_mins.map(|m| now + Duration::minutes(m)),
             prep_minutes: 15,
             created_at: now - Duration::minutes(30),
+            proof_at: Some(now - Duration::minutes(25)),
             done_at: done_offset_mins.map(|m| now + Duration::minutes(m)),
             updated_at: now + Duration::minutes(updated_offset_mins),
             is_scheduled_booking: false,
@@ -2496,7 +2569,7 @@ mod tests {
             booking_ready_at: Some(now - Duration::minutes(10)),
             ..sample_refund_row("done", "paid", None, None, Some(30), 30)
         };
-        assert!(evaluate_customer_refund_eligibility(&ready_on_time).is_err());
+        assert!(evaluate_customer_refund_eligibility(&ready_on_time, 10).is_err());
 
         // Booking still cooking past scheduled pickup without booking_ready_at IS late
         let cooking_late = RefundOrderCheckRow {
@@ -2506,7 +2579,7 @@ mod tests {
             ..sample_refund_row("cooking", "paid", None, None, None, 0)
         };
         assert_eq!(
-            evaluate_customer_refund_eligibility(&cooking_late).unwrap(),
+            evaluate_customer_refund_eligibility(&cooking_late, 10).unwrap(),
             CustomerRefundEligibility::LatePrep
         );
 
@@ -2524,7 +2597,7 @@ mod tests {
                 0,
             )
         };
-        assert!(evaluate_customer_refund_eligibility(&booking_timeout).is_err());
+        assert!(evaluate_customer_refund_eligibility(&booking_timeout, 10).is_err());
     }
 
     #[test]
@@ -2538,7 +2611,13 @@ mod tests {
             0,
         );
         assert_eq!(
-            evaluate_customer_refund_eligibility(&timeout_row).unwrap(),
+            evaluate_customer_refund_eligibility(&timeout_row, 10).unwrap(),
+            CustomerRefundEligibility::ConfirmTimeout
+        );
+
+        let pending_timeout_row = sample_refund_row("waiting", "claimed", None, None, None, 0);
+        assert_eq!(
+            evaluate_customer_refund_eligibility(&pending_timeout_row, 10).unwrap(),
             CustomerRefundEligibility::ConfirmTimeout
         );
 
@@ -2550,7 +2629,7 @@ mod tests {
             None,
             0,
         );
-        assert!(evaluate_customer_refund_eligibility(&unpaid_row).is_err());
+        assert!(evaluate_customer_refund_eligibility(&unpaid_row, 10).is_err());
 
         let rejected_row = sample_refund_row(
             "cancelled",
@@ -2560,24 +2639,24 @@ mod tests {
             None,
             0,
         );
-        assert!(evaluate_customer_refund_eligibility(&rejected_row).is_err());
+        assert!(evaluate_customer_refund_eligibility(&rejected_row, 10).is_err());
 
         let cooking_on_time = sample_refund_row("cooking", "paid", None, Some(5), None, 0);
-        assert!(evaluate_customer_refund_eligibility(&cooking_on_time).is_err());
+        assert!(evaluate_customer_refund_eligibility(&cooking_on_time, 10).is_err());
 
         let cooking_late = sample_refund_row("cooking", "paid", None, Some(-2), None, 0);
         assert_eq!(
-            evaluate_customer_refund_eligibility(&cooking_late).unwrap(),
+            evaluate_customer_refund_eligibility(&cooking_late, 10).unwrap(),
             CustomerRefundEligibility::LatePrep
         );
 
         // Finished on time (`done_at < eta_at`), even though `updated_at` was bumped later
         let done_on_time = sample_refund_row("done", "paid", None, Some(5), Some(1), 20);
-        assert!(evaluate_customer_refund_eligibility(&done_on_time).is_err());
+        assert!(evaluate_customer_refund_eligibility(&done_on_time, 10).is_err());
 
         let done_late = sample_refund_row("done", "paid", None, Some(5), Some(10), 10);
         assert_eq!(
-            evaluate_customer_refund_eligibility(&done_late).unwrap(),
+            evaluate_customer_refund_eligibility(&done_late, 10).unwrap(),
             CustomerRefundEligibility::LatePrep
         );
     }

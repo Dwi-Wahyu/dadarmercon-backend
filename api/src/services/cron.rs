@@ -11,21 +11,16 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub fn spawn_background_jobs(pool: PgPool, r2: R2Service, hub: RealtimeHub, push: PushService) {
-    // Fast 30s loop: expire unpaid QRIS orders, cancel overdue claimed orders, auto-confirm 15-min refund payouts
+    // Fast 30s loop: expire unpaid QRIS orders, auto-confirm 15-min refund payouts
     let fast_pool = pool.clone();
     let fast_hub = hub.clone();
-    let fast_push = push.clone();
+    let _ = &push;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
             if let Err(e) = expire_unpaid_orders(&fast_pool, &fast_hub).await {
                 tracing::error!("Expire unpaid orders job error: {e}");
-            }
-            if let Err(e) =
-                cancel_expired_claimed_orders(&fast_pool, &fast_hub, &fast_push, None).await
-            {
-                tracing::error!("Cancel expired claimed orders job error: {e}");
             }
             if let Err(e) = auto_confirm_refunds(&fast_pool, &fast_hub).await {
                 tracing::error!("Auto-confirm refunds job error: {e}");
@@ -55,6 +50,7 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     let due_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM orders
          WHERE source = 'qr'
+           AND is_scheduled_booking = FALSE
            AND status = 'waiting'
            AND canceled = FALSE
            AND payment_status IN ('unpaid', 'rejected')
@@ -77,6 +73,7 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
                  cancel_reason = 'Melewati batas waktu pembayaran',
                  canceled_at = NOW()
              WHERE id = $1
+               AND is_scheduled_booking = FALSE
                AND status = 'waiting'
                AND payment_status IN ('unpaid', 'rejected')
                AND pay_by <= NOW()
@@ -141,6 +138,7 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     Ok(())
 }
 
+#[allow(dead_code)]
 pub async fn cancel_expired_claimed_orders(
     pool: &PgPool,
     hub: &RealtimeHub,
