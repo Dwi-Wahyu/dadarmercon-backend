@@ -3,8 +3,11 @@ use crate::services::cron::reverse_order_commission_tx;
 use crate::services::push::PushService;
 use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
-use actix_web::{get, post, web, HttpResponse};
-use chrono::{Datelike, Duration, NaiveTime, Utc};
+use crate::services::suspend::{
+    extract_browser_id, format_until_id, get_browser_suspend, record_unpaid_cancel_tx,
+};
+use actix_web::{get, post, web, HttpRequest, HttpResponse};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{BTreeSet, HashMap};
@@ -48,6 +51,8 @@ pub struct CreateOrderReq {
     #[serde(default)]
     pub note: String,
     pub lines: Vec<OrderLineInput>,
+    #[serde(default)]
+    pub browser_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -133,6 +138,8 @@ pub struct OrderDto {
     pub proof_at: Option<i64>,
     pub proof_url: Option<String>,
     pub proof_reject_reason: Option<String>,
+    pub proof_rejection_count: i32,
+    pub customer_rejection_count: i32,
     pub cancel_reason: Option<String>,
     pub cash_received_cents: Option<i32>,
     pub cash_change_cents: Option<i32>,
@@ -213,6 +220,8 @@ pub async fn build_order_dto(
         proof_at: Option<chrono::DateTime<Utc>>,
         proof_object_key: Option<String>,
         proof_reject_reason: Option<String>,
+        proof_rejection_count: i32,
+        customer_rejection_count: i32,
         cancel_reason: Option<String>,
         cash_received_cents: Option<i32>,
         cash_change_cents: Option<i32>,
@@ -224,14 +233,18 @@ pub async fn build_order_dto(
 
     let row = sqlx::query_as::<_, OrderRow>(
         r#"
-        SELECT id, queue_number, ref AS ref_code, customer_name, table_id, fulfillment::text AS fulfillment, note,
-               subtotal_cents, platform_fee_cents, total_cents,
-               status::text AS status, payment_status::text AS payment_status, pay_method::text AS pay_method, source::text AS source, profit_mode, qris_payload,
-               pay_by, eta_at, proof_at, proof_object_key, proof_reject_reason,
-               cancel_reason, cash_received_cents, cash_change_cents,
-               refund_amount_cents, stock_restored,
-               created_at, updated_at
-        FROM orders WHERE id = $1
+        SELECT o.id, o.queue_number, o.ref AS ref_code, o.customer_name, o.table_id, o.fulfillment::text AS fulfillment, o.note,
+               o.subtotal_cents, o.platform_fee_cents, o.total_cents,
+               o.status::text AS status, o.payment_status::text AS payment_status, o.pay_method::text AS pay_method, o.source::text AS source, o.profit_mode, o.qris_payload,
+               o.pay_by, o.eta_at, o.proof_at, o.proof_object_key, o.proof_reject_reason,
+               o.proof_rejection_count,
+               COALESCE(bs.fictitious_order_count, 0)::int AS customer_rejection_count,
+               o.cancel_reason, o.cash_received_cents, o.cash_change_cents,
+               o.refund_amount_cents, o.stock_restored,
+               o.created_at, o.updated_at
+        FROM orders o
+        LEFT JOIN browser_suspends bs ON bs.browser_id = o.browser_id
+        WHERE o.id = $1
         "#,
     )
     .bind(order_id)
@@ -395,6 +408,8 @@ pub async fn build_order_dto(
         proof_at: row.proof_at.map(|d| d.timestamp_millis()),
         proof_url,
         proof_reject_reason: row.proof_reject_reason,
+        proof_rejection_count: row.proof_rejection_count,
+        customer_rejection_count: row.customer_rejection_count,
         cancel_reason: row.cancel_reason,
         cash_received_cents: row.cash_received_cents,
         cash_change_cents: row.cash_change_cents,
@@ -552,6 +567,7 @@ pub async fn insert_order_tx(
     source: &str,
     cash_received_cents: Option<i32>,
     created_by: Option<Uuid>,
+    browser_id: Option<&str>,
 ) -> Result<(Uuid, i32, String, i32, Option<String>, i64, bool), AppError> {
     if customer_name.trim().is_empty() {
         return Err(AppError::BadRequest("Nama pemesan wajib diisi".into()));
@@ -564,6 +580,33 @@ pub async fn insert_order_tx(
     }
     if fulfillment == "delivery" && table_id.trim().is_empty() {
         return Err(AppError::BadRequest("Nomor meja wajib dipilih untuk antar ke meja".into()));
+    }
+
+    if source == "qr" {
+        if let Some(bid) = browser_id {
+            if let Some(susp) = get_browser_suspend(pool, bid).await? {
+                if susp.is_suspended {
+                    let reason = susp
+                        .suspend_reason
+                        .unwrap_or_else(|| "Pelanggaran ketentuan layanan.".to_string());
+                    let until_str = susp
+                        .suspended_until
+                        .and_then(DateTime::<Utc>::from_timestamp_millis)
+                        .map(|dt| {
+                            if (dt - Utc::now()).num_days() > 300 {
+                                "secara permanen".to_string()
+                            } else {
+                                format!("sampai {}", format_until_id(dt))
+                            }
+                        })
+                        .unwrap_or_default();
+                    return Err(AppError::Unprocessable(
+                        format!("Akses pemesanan browser ini dibatasi {until_str}. Alasan: {reason}"),
+                        "CUSTOMER_SUSPENDED",
+                    ));
+                }
+            }
+        }
     }
 
     let mut tx = pool.begin().await?;
@@ -890,12 +933,12 @@ pub async fn insert_order_tx(
           id, queue_number, ref, customer_name, table_id, fulfillment, note,
           subtotal_cents, platform_fee_cents, total_cents, status, payment_status, pay_method, source, profit_mode,
           qris_payload, pay_window_minutes, prep_minutes, pay_by, eta_at,
-          cash_received_cents, cash_change_cents, stock_deducted, created_by
+          cash_received_cents, cash_change_cents, stock_deducted, created_by, browser_id
         ) VALUES (
           $1, $2, $3, $4, $5, $6::fulfillment_type, $7,
           $8, $9, $10, $11::order_status, $12::payment_status, $13::pay_method, $14::order_source, $15,
           $16, $17, $18, $19, $20,
-          $21, $22, $23, $24
+          $21, $22, $23, $24, $25
         )
         "#,
     )
@@ -923,6 +966,7 @@ pub async fn insert_order_tx(
     .bind(cash_change)
     .bind(&stock_json)
     .bind(created_by)
+    .bind(browser_id)
     .execute(&mut *tx)
     .await?;
 
@@ -970,10 +1014,23 @@ pub async fn insert_order_tx(
 
 #[post("/orders")]
 pub async fn create_order(
+    req: HttpRequest,
     pool: web::Data<PgPool>,
     hub: web::Data<RealtimeHub>,
     body: web::Json<CreateOrderReq>,
 ) -> Result<HttpResponse, AppError> {
+    let browser_id = extract_browser_id(&req).or_else(|| {
+        body.browser_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .map(str::to_string)
+    });
     let (order_id, queue_number, ref_code, total_cents, qris_payload, pay_by, stock_changed) =
         insert_order_tx(
             pool.get_ref(),
@@ -986,6 +1043,7 @@ pub async fn create_order(
             "qr",
             None,
             None,
+            browser_id.as_deref(),
         )
         .await?;
 
@@ -1067,7 +1125,7 @@ async fn expire_order_if_lapsed(
     order_id: Uuid,
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
-    let res = sqlx::query(
+    let expired_row: Option<(String, Option<String>)> = sqlx::query_as(
         "UPDATE orders
          SET status = 'cancelled',
              canceled = TRUE,
@@ -1078,14 +1136,23 @@ async fn expire_order_if_lapsed(
            AND status = 'waiting'
            AND canceled = FALSE
            AND payment_status IN ('unpaid', 'rejected')
-           AND pay_by <= NOW()",
+           AND pay_by <= NOW()
+         RETURNING payment_status::text, browser_id",
     )
     .bind(order_id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if res.rows_affected() > 0 {
+    if let Some((pay_st, browser_id)) = expired_row {
         let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+        let mut suspended_info: Option<(String, i64, String)> = None;
+        if pay_st == "unpaid" {
+            if let Some(ref bid) = browser_id {
+                if let Some((until, reason)) = record_unpaid_cancel_tx(&mut tx, bid).await? {
+                    suspended_info = Some((bid.clone(), until.timestamp_millis(), reason));
+                }
+            }
+        }
         tx.commit().await?;
 
         hub.publish(
@@ -1107,6 +1174,18 @@ async fn expire_order_if_lapsed(
         .await;
         if restored {
             hub.publish("stock.updated", serde_json::json!({})).await;
+        }
+        if let Some((bid, until_ms, reason)) = suspended_info {
+            hub.publish(
+                "customer.suspended",
+                serde_json::json!({
+                    "browser_id": bid,
+                    "suspended_until": until_ms,
+                    "suspend_category": "unpaid_cancel",
+                    "suspend_reason": reason,
+                }),
+            )
+            .await;
         }
     }
 
@@ -1135,6 +1214,153 @@ pub async fn expire_order(
 ) -> Result<HttpResponse, AppError> {
     let order_id = path.into_inner();
     expire_order_if_lapsed(pool.get_ref(), hub.get_ref(), order_id).await?;
+    let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
+    Ok(HttpResponse::Ok().json(dto))
+}
+
+#[derive(Deserialize)]
+pub struct CustomerCancelReq {
+    pub reason: String,
+}
+
+#[post("/orders/{id}/cancel")]
+pub async fn cancel_order_by_customer(
+    pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
+    hub: web::Data<RealtimeHub>,
+    push: web::Data<PushService>,
+    path: web::Path<Uuid>,
+    body: web::Json<CustomerCancelReq>,
+) -> Result<HttpResponse, AppError> {
+    let order_id = path.into_inner();
+    let reason = body.reason.trim();
+    if reason.chars().count() < 10 {
+        return Err(AppError::BadRequest(
+            "Alasan pembatalan minimal 10 karakter".into(),
+        ));
+    }
+    let clean_reason: String = reason.chars().take(200).collect();
+
+    let mut tx = pool.begin().await?;
+
+    let row: Option<(String, String, bool, String, i32, i32, String)> = sqlx::query_as(
+        "SELECT status::text, payment_status::text, canceled, source::text, total_cents, queue_number, customer_name
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((status, payment_status, canceled, source, total_cents, queue_number, customer_name)) =
+        row
+    else {
+        return Err(AppError::NotFound("Pesanan tidak ditemukan".into()));
+    };
+
+    if source != "qr" || canceled || status != "waiting" || payment_status != "claimed" {
+        return Err(AppError::Unprocessable(
+            "Pesanan sudah diproses atau tidak dapat dibatalkan".into(),
+            "CANCEL_BLOCKED",
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE orders
+         SET status = 'cancelled',
+             canceled = TRUE,
+             cancel_reason = $2,
+             canceled_at = NOW()
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(&clean_reason)
+    .execute(&mut *tx)
+    .await?;
+
+    let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+
+    let has_refund: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = $1 AND type = 'refund')",
+    )
+    .bind(order_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let created_dispute_id = if !has_refund {
+        let dispute_id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO disputes (
+                id, order_id, type, status, amount_cents, reason, reason_label, description, photo_keys
+            ) VALUES (
+                $1, $2, 'refund', 'open', $3, 'customer_cancel_15s',
+                'Pembatalan pelanggan dalam 15 detik', $4, '[]'::jsonb
+            )
+            "#,
+        )
+        .bind(dispute_id)
+        .bind(order_id)
+        .bind(total_cents)
+        .bind(&clean_reason)
+        .execute(&mut *tx)
+        .await?;
+        Some(dispute_id)
+    } else {
+        None
+    };
+
+    tx.commit().await?;
+
+    hub.publish(
+        "order.cancelled",
+        serde_json::json!({
+            "order_id": order_id,
+            "cancel_reason": &clean_reason,
+        }),
+    )
+    .await;
+    hub.publish(
+        "order.status_changed",
+        serde_json::json!({
+            "order_id": order_id,
+            "status": "cancelled",
+            "updated_at": Utc::now().timestamp_millis(),
+        }),
+    )
+    .await;
+    if restored {
+        hub.publish("stock.updated", serde_json::json!({})).await;
+    }
+
+    if let Some(dispute_id) = created_dispute_id {
+        hub.publish(
+            "dispute.updated",
+            serde_json::json!({
+                "dispute_id": dispute_id,
+                "order_id": order_id,
+                "type": "refund",
+                "status": "open",
+                "amount_cents": total_cents,
+                "queue_number": queue_number,
+                "customer_name": &customer_name,
+            }),
+        )
+        .await;
+        push.notify_staff(
+            pool.get_ref(),
+            "Pembatalan Pesanan & Refund",
+            &format!(
+                "Antrean #{:02} ({}) membatalkan pesanan (Rp{}). Masuk antrean refund.",
+                queue_number, customer_name, total_cents
+            ),
+            "/owner/disputes",
+            &format!("dispute-{dispute_id}"),
+        )
+        .await;
+    }
+
     let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
     Ok(HttpResponse::Ok().json(dto))
 }

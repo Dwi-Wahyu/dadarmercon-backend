@@ -73,6 +73,7 @@ async fn main() -> std::io::Result<()> {
                 header::AUTHORIZATION,
                 header::ACCEPT,
                 header::CONTENT_TYPE,
+                header::HeaderName::from_static("x-browser-id"),
             ])
             .supports_credentials()
             .max_age(3600);
@@ -96,6 +97,7 @@ async fn main() -> std::io::Result<()> {
                     .service(routes::auth::logout)
                     // Public
                     .service(routes::public::get_public_config)
+                    .service(routes::public::get_customer_suspend_status)
                     .service(routes::public::get_categories)
                     .service(routes::public::get_menu)
                     .service(routes::public::get_menu_detail)
@@ -107,6 +109,7 @@ async fn main() -> std::io::Result<()> {
                     .service(routes::orders::lookup_order_by_ref)
                     .service(routes::orders::get_order)
                     .service(routes::orders::expire_order)
+                    .service(routes::orders::cancel_order_by_customer)
                     .service(routes::orders::request_proof_upload_url)
                     .service(routes::orders::confirm_proof)
                     .service(routes::orders::request_dispute_proof_upload_url)
@@ -148,8 +151,12 @@ async fn main() -> std::io::Result<()> {
                     .service(routes::admin::list_admin_disputes)
                     .service(routes::admin::update_dispute)
                     .service(routes::admin::mark_dispute_sent)
+                    .service(routes::admin::complete_wa_refund)
                     .service(routes::admin::list_admin_reviews)
                     .service(routes::admin::update_review)
+                    .service(routes::admin::delete_review_and_suspend)
+                    .service(routes::admin::list_admin_suspends)
+                    .service(routes::admin::reset_admin_suspend)
                     .service(routes::admin::get_admin_analytics)
                     // Superadmin
                     .service(routes::superadmin::get_superadmin_analytics)
@@ -159,7 +166,10 @@ async fn main() -> std::io::Result<()> {
                     .service(routes::superadmin::mark_billing_paid)
                     .service(routes::superadmin::sync_weekly_billing)
                     .service(routes::superadmin::get_platform_config)
-                    .service(routes::superadmin::update_platform_config),
+                    .service(routes::superadmin::update_platform_config)
+                    .service(routes::superadmin::list_superadmin_suspends)
+                    .service(routes::superadmin::manual_suspend_superadmin)
+                    .service(routes::superadmin::reset_superadmin_suspend),
             )
     })
     .bind(&bind_addr)?

@@ -4,7 +4,10 @@ use crate::services::auth::AuthUser;
 use crate::services::cron::run_daily_billing_if_due;
 use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
-use actix_web::{get, patch, post, web, HttpResponse};
+use crate::services::suspend::{
+    apply_browser_suspend_tx, extract_browser_id, load_suspend_policy, SuspendPolicyDto,
+};
+use actix_web::{get, patch, post, web, HttpRequest, HttpResponse};
 use chrono::{Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, QueryBuilder};
@@ -562,12 +565,14 @@ pub async fn get_platform_config(
 ) -> Result<HttpResponse, AppError> {
     user.require_superadmin()?;
 
-    let row = sqlx::query_as::<_, (Uuid, String, i32, bool)>(
-        "SELECT id, billing_period, overdue_after_days, is_trial
+    let row = sqlx::query_as::<_, (Uuid, String, i32, bool, Option<String>)>(
+        "SELECT id, billing_period, overdue_after_days, is_trial, terms_and_conditions_text
          FROM platform_config LIMIT 1",
     )
     .fetch_one(pool.get_ref())
     .await?;
+
+    let suspend_policy = load_suspend_policy(pool.get_ref()).await?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "id": row.0,
@@ -576,12 +581,22 @@ pub async fn get_platform_config(
         "billing_period": row.1,
         "overdue_after_days": row.2,
         "is_trial": row.3,
+        "terms_and_conditions_text": row.4,
+        "suspend_policy": suspend_policy,
     })))
 }
 
 #[derive(Deserialize)]
 pub struct UpdatePlatformConfigReq {
     pub is_trial: Option<bool>,
+    pub terms_and_conditions_text: Option<String>,
+    pub proof_rejection_enabled: Option<bool>,
+    pub proof_rejection_max_count: Option<i32>,
+    pub proof_rejection_duration_days: Option<i32>,
+    pub unpaid_cancel_enabled: Option<bool>,
+    pub unpaid_cancel_max_per_day: Option<i32>,
+    pub unpaid_cancel_duration_mode: Option<String>,
+    pub unpaid_cancel_duration_days: Option<i32>,
 }
 
 #[patch("/superadmin/config")]
@@ -593,6 +608,42 @@ pub async fn update_platform_config(
 ) -> Result<HttpResponse, AppError> {
     user.require_superadmin()?;
 
+    if let Some(v) = body.proof_rejection_max_count {
+        if !(1..=20).contains(&v) {
+            return Err(AppError::BadRequest(
+                "Batas penolakan bukti bayar harus antara 1 sampai 20".into(),
+            ));
+        }
+    }
+    if let Some(v) = body.proof_rejection_duration_days {
+        if !(1..=365).contains(&v) {
+            return Err(AppError::BadRequest(
+                "Durasi suspend penolakan bukti harus antara 1 sampai 365 hari".into(),
+            ));
+        }
+    }
+    if let Some(v) = body.unpaid_cancel_max_per_day {
+        if !(1..=50).contains(&v) {
+            return Err(AppError::BadRequest(
+                "Batas batal sebelum bayar per hari harus antara 1 sampai 50".into(),
+            ));
+        }
+    }
+    if let Some(ref mode) = body.unpaid_cancel_duration_mode {
+        if !matches!(mode.as_str(), "end_of_day" | "custom_days") {
+            return Err(AppError::BadRequest(
+                "unpaid_cancel_duration_mode harus end_of_day atau custom_days".into(),
+            ));
+        }
+    }
+    if let Some(v) = body.unpaid_cancel_duration_days {
+        if !(1..=365).contains(&v) {
+            return Err(AppError::BadRequest(
+                "Durasi suspend batal sebelum bayar harus antara 1 sampai 365 hari".into(),
+            ));
+        }
+    }
+
     let id: Uuid = sqlx::query_scalar("SELECT id FROM platform_config LIMIT 1")
         .fetch_one(pool.get_ref())
         .await?;
@@ -602,7 +653,14 @@ pub async fn update_platform_config(
         UPDATE platform_config SET
             fee_per_qty_cents = $2,
             free_threshold_qty = $3,
-            is_trial = COALESCE($4, is_trial)
+            is_trial = COALESCE($4, is_trial),
+            proof_rejection_enabled = COALESCE($5, proof_rejection_enabled),
+            proof_rejection_max_count = COALESCE($6, proof_rejection_max_count),
+            proof_rejection_duration_days = COALESCE($7, proof_rejection_duration_days),
+            unpaid_cancel_enabled = COALESCE($8, unpaid_cancel_enabled),
+            unpaid_cancel_max_per_day = COALESCE($9, unpaid_cancel_max_per_day),
+            unpaid_cancel_duration_mode = COALESCE($10, unpaid_cancel_duration_mode),
+            unpaid_cancel_duration_days = COALESCE($11, unpaid_cancel_duration_days)
         WHERE id = $1
         "#,
     )
@@ -610,10 +668,196 @@ pub async fn update_platform_config(
     .bind(FIXED_FEE_PER_QTY)
     .bind(FIXED_FREE_THRESHOLD_QTY)
     .bind(body.is_trial)
+    .bind(body.proof_rejection_enabled)
+    .bind(body.proof_rejection_max_count)
+    .bind(body.proof_rejection_duration_days)
+    .bind(body.unpaid_cancel_enabled)
+    .bind(body.unpaid_cancel_max_per_day)
+    .bind(body.unpaid_cancel_duration_mode.as_deref())
+    .bind(body.unpaid_cancel_duration_days)
     .execute(pool.get_ref())
     .await?;
 
+    if let Some(ref tc) = body.terms_and_conditions_text {
+        let trimmed = tc.trim();
+        let next_tc: Option<&str> = if trimmed.is_empty() { None } else { Some(trimmed) };
+        sqlx::query("UPDATE platform_config SET terms_and_conditions_text = $2 WHERE id = $1")
+            .bind(id)
+            .bind(next_tc)
+            .execute(pool.get_ref())
+            .await?;
+    }
+
     hub.publish("store.config_updated", serde_json::json!({})).await;
+
+    let suspend_policy: SuspendPolicyDto = load_suspend_policy(pool.get_ref()).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "suspend_policy": suspend_policy,
+    })))
+}
+
+#[get("/superadmin/suspends")]
+pub async fn list_superadmin_suspends(
+    req: HttpRequest,
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+) -> Result<HttpResponse, AppError> {
+    user.require_superadmin()?;
+    let current_bid = extract_browser_id(&req);
+
+    #[derive(sqlx::FromRow, Serialize)]
+    struct Row {
+        browser_id: String,
+        fictitious_order_count: i32,
+        unpaid_cancel_count: i32,
+        suspended_until: Option<i64>,
+        suspend_category: Option<String>,
+        suspend_reason: Option<String>,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
+        r#"
+        SELECT browser_id,
+               fictitious_order_count,
+               unpaid_cancel_count,
+               (EXTRACT(EPOCH FROM suspended_until) * 1000)::bigint AS suspended_until,
+               suspend_category,
+               suspend_reason
+        FROM browser_suspends
+        WHERE suspended_until IS NOT NULL AND suspended_until > NOW()
+        ORDER BY updated_at DESC
+        LIMIT 50
+        "#,
+    )
+    .fetch_all(pool.get_ref())
+    .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "current_browser_id": current_bid,
+        "items": rows,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ManualSuspendReq {
+    pub browser_id: Option<String>,
+    pub days: i32,
+    pub reason: Option<String>,
+}
+
+#[post("/superadmin/suspends/manual")]
+pub async fn manual_suspend_superadmin(
+    req: HttpRequest,
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    body: web::Json<ManualSuspendReq>,
+) -> Result<HttpResponse, AppError> {
+    user.require_superadmin()?;
+    let bid = body
+        .browser_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_browser_id(&req))
+        .ok_or_else(|| AppError::BadRequest("browser_id tidak ditemukan".into()))?;
+
+    let days = body.days.clamp(1, 3650);
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Disuspend manual oleh pengelola.");
+
+    let until = Utc::now() + Duration::days(days as i64);
+    let mut tx = pool.begin().await?;
+    apply_browser_suspend_tx(&mut tx, &bid, "manual", until, reason).await?;
+    tx.commit().await?;
+
+    let until_ms = until.timestamp_millis();
+    hub.publish(
+        "customer.suspended",
+        serde_json::json!({
+            "browser_id": &bid,
+            "suspended_until": until_ms,
+            "suspend_category": "manual",
+            "suspend_reason": reason,
+        }),
+    )
+    .await;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "browser_id": bid,
+        "suspended_until": until_ms,
+        "suspend_reason": reason,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SuperadminResetSuspendReq {
+    pub browser_id: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[post("/superadmin/suspends/reset")]
+pub async fn reset_superadmin_suspend(
+    req: HttpRequest,
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    body: Option<web::Json<SuperadminResetSuspendReq>>,
+) -> Result<HttpResponse, AppError> {
+    user.require_superadmin()?;
+    let payload = body.map(|b| b.into_inner()).unwrap_or_default();
+    let target_bid = payload
+        .browser_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_browser_id(&req));
+
+    if payload.all || target_bid.is_none() {
+        sqlx::query(
+            "UPDATE browser_suspends
+             SET fictitious_order_count = 0,
+                 unpaid_cancel_date = NULL,
+                 unpaid_cancel_count = 0,
+                 suspended_until = NULL,
+                 suspend_category = NULL,
+                 suspend_reason = NULL,
+                 updated_at = NOW()",
+        )
+        .execute(pool.get_ref())
+        .await?;
+        hub.publish("customer.unsuspended", serde_json::json!({ "all": true }))
+            .await;
+    } else if let Some(ref bid) = target_bid {
+        sqlx::query(
+            "UPDATE browser_suspends
+             SET fictitious_order_count = 0,
+                 unpaid_cancel_date = NULL,
+                 unpaid_cancel_count = 0,
+                 suspended_until = NULL,
+                 suspend_category = NULL,
+                 suspend_reason = NULL,
+                 updated_at = NOW()
+             WHERE browser_id = $1",
+        )
+        .bind(bid)
+        .execute(pool.get_ref())
+        .await?;
+        hub.publish(
+            "customer.unsuspended",
+            serde_json::json!({ "browser_id": bid }),
+        )
+        .await;
+    }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
 }

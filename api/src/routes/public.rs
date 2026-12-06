@@ -1,8 +1,11 @@
 use crate::error::AppError;
 use crate::services::r2::R2Service;
-use actix_web::{get, web, HttpResponse};
+use crate::services::suspend::{
+    extract_browser_id, get_browser_suspend, load_suspend_policy, SuspendPolicyDto,
+};
+use actix_web::{get, web, HttpRequest, HttpResponse};
 use chrono::NaiveTime;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -31,6 +34,8 @@ pub struct PublicConfigDto {
     pub platform_fee_per_qty_cents: i32,
     pub platform_free_threshold_qty: i32,
     pub platform_is_trial: bool,
+    pub suspend_policy: SuspendPolicyDto,
+    pub terms_and_conditions_text: Option<String>,
     pub business_hours: Vec<BusinessHourDto>,
 }
 
@@ -61,9 +66,12 @@ pub async fn get_public_config(
     .fetch_one(pool.get_ref())
     .await?;
 
-    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
-        .fetch_one(pool.get_ref())
-        .await?;
+    let (is_trial, terms_and_conditions_text): (bool, Option<String>) = sqlx::query_as(
+        "SELECT is_trial, terms_and_conditions_text FROM platform_config LIMIT 1",
+    )
+    .fetch_one(pool.get_ref())
+    .await?;
+    let suspend_policy = load_suspend_policy(pool.get_ref()).await?;
     let fee_per_qty: i32 = 500;
     let free_threshold: i32 = 5;
 
@@ -104,8 +112,48 @@ pub async fn get_public_config(
         platform_fee_per_qty_cents: fee_per_qty,
         platform_free_threshold_qty: free_threshold,
         platform_is_trial: is_trial,
+        suspend_policy,
+        terms_and_conditions_text,
         business_hours,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct CustomerSuspendQuery {
+    pub browser_id: Option<String>,
+}
+
+#[get("/customer/suspend")]
+pub async fn get_customer_suspend_status(
+    req: HttpRequest,
+    pool: web::Data<PgPool>,
+    query: web::Query<CustomerSuspendQuery>,
+) -> Result<HttpResponse, AppError> {
+    let policy = load_suspend_policy(pool.get_ref()).await?;
+    let browser_id = extract_browser_id(&req).or_else(|| {
+        query
+            .browser_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .map(str::to_string)
+    });
+
+    let state = match browser_id.as_deref() {
+        Some(bid) => get_browser_suspend(pool.get_ref(), bid).await?,
+        None => None,
+    };
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "browser_id": browser_id,
+        "policy": policy,
+        "state": state,
+    })))
 }
 
 #[derive(Serialize)]

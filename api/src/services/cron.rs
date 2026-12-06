@@ -4,6 +4,7 @@ use crate::routes::orders::{
 use crate::services::push::PushService;
 use crate::services::r2::R2Service;
 use crate::services::redis_ws::RealtimeHub;
+use crate::services::suspend::record_unpaid_cancel_tx;
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
@@ -69,7 +70,7 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     let mut any_stock_restored = false;
     for order_id in due_ids {
         let mut tx = pool.begin().await?;
-        let res = sqlx::query(
+        let expired_row: Option<(String, Option<String>)> = sqlx::query_as(
             "UPDATE orders
              SET status = 'cancelled',
                  canceled = TRUE,
@@ -78,16 +79,25 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
              WHERE id = $1
                AND status = 'waiting'
                AND payment_status IN ('unpaid', 'rejected')
-               AND pay_by <= NOW()",
+               AND pay_by <= NOW()
+             RETURNING payment_status::text, browser_id",
         )
         .bind(order_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        if res.rows_affected() > 0 {
+        if let Some((pay_st, browser_id)) = expired_row {
             if let Ok(restored) = restore_order_stock_tx(&mut tx, order_id).await {
                 if restored {
                     any_stock_restored = true;
+                }
+            }
+            let mut suspended_info: Option<(String, i64, String)> = None;
+            if pay_st == "unpaid" {
+                if let Some(ref bid) = browser_id {
+                    if let Ok(Some((until, reason))) = record_unpaid_cancel_tx(&mut tx, bid).await {
+                        suspended_info = Some((bid.clone(), until.timestamp_millis(), reason));
+                    }
                 }
             }
             tx.commit().await?;
@@ -109,6 +119,18 @@ async fn expire_unpaid_orders(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
                 }),
             )
             .await;
+            if let Some((bid, until_ms, reason)) = suspended_info {
+                hub.publish(
+                    "customer.suspended",
+                    serde_json::json!({
+                        "browser_id": bid,
+                        "suspended_until": until_ms,
+                        "suspend_category": "unpaid_cancel",
+                        "suspend_reason": reason,
+                    }),
+                )
+                .await;
+            }
         }
     }
 

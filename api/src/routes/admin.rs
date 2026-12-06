@@ -9,7 +9,10 @@ use crate::services::cron::reverse_order_commission_tx;
 use crate::services::push::PushService;
 use crate::services::r2::{R2Service, UploadContext};
 use crate::services::redis_ws::RealtimeHub;
-use actix_web::{delete, get, patch, post, put, web, HttpResponse};
+use crate::services::suspend::{
+    apply_browser_suspend_tx, extract_browser_id, record_proof_rejection_tx, ProofRejectionOutcome,
+};
+use actix_web::{delete, get, patch, post, put, web, HttpRequest, HttpResponse};
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
 use serde::{Deserialize, Serialize};
@@ -448,6 +451,7 @@ pub async fn create_pos_order(
         "pos",
         body.cash_received_cents,
         Some(user.id),
+        None,
     )
     .await?;
 
@@ -1291,15 +1295,16 @@ pub async fn update_order_status(
     user.require_staff()?;
     let order_id = path.into_inner();
 
-    let current = sqlx::query_as::<_, (String, String, i32, i32)>(
-        "SELECT status::text, payment_status::text, prep_minutes, queue_number FROM orders WHERE id = $1",
+    let current = sqlx::query_as::<_, (String, String, i32, i32, Option<String>)>(
+        "SELECT status::text, payment_status::text, prep_minutes, queue_number, browser_id FROM orders WHERE id = $1",
     )
     .bind(order_id)
     .fetch_optional(pool.get_ref())
     .await?
     .ok_or_else(|| AppError::NotFound("Pesanan tidak ditemukan".into()))?;
 
-    let (status, payment_status, default_prep, queue_number) = current;
+    let (status, payment_status, default_prep, queue_number, browser_id) = current;
+    let mut reject_result: Option<ProofRejectionOutcome> = None;
 
     match body.action.as_str() {
         "verify_payment" => {
@@ -1340,28 +1345,118 @@ pub async fn update_order_status(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Bukti pembayaran tidak valid atau nominal tidak sesuai");
 
-            sqlx::query(
-                "UPDATE orders SET payment_status = 'rejected', proof_reject_reason = $2 WHERE id = $1",
-            )
-            .bind(order_id)
-            .bind(reason)
-            .execute(pool.get_ref())
-            .await?;
+            let mut tx = pool.begin().await?;
+            let outcome =
+                record_proof_rejection_tx(&mut tx, order_id, browser_id.as_deref()).await?;
 
-            hub.publish(
-                "payment.rejected",
-                serde_json::json!({ "order_id": order_id, "reject_reason": reason }),
-            )
-            .await;
-            push.notify_order(
-                pool.get_ref(),
-                order_id,
-                "Bukti Pembayaran Ditolak",
-                reason,
-                &format!("/pay/{order_id}"),
-                &format!("order-reject-{order_id}"),
-            )
-            .await;
+            if outcome.is_suspended {
+                let suspend_reason = outcome
+                    .suspend_reason
+                    .as_deref()
+                    .unwrap_or(reason);
+
+                sqlx::query(
+                    "UPDATE orders
+                     SET payment_status = 'rejected',
+                         proof_reject_reason = $2,
+                         status = 'cancelled',
+                         canceled = TRUE,
+                         cancel_reason = $2,
+                         canceled_at = NOW()
+                     WHERE id = $1",
+                )
+                .bind(order_id)
+                .bind(suspend_reason)
+                .execute(&mut *tx)
+                .await?;
+
+                let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+                tx.commit().await?;
+
+                hub.publish(
+                    "payment.rejected",
+                    serde_json::json!({
+                        "order_id": order_id,
+                        "reject_reason": suspend_reason,
+                        "is_suspended": true,
+                        "count": outcome.count,
+                        "max_count": outcome.max_count,
+                    }),
+                )
+                .await;
+                hub.publish(
+                    "order.cancelled",
+                    serde_json::json!({
+                        "order_id": order_id,
+                        "cancel_reason": suspend_reason,
+                    }),
+                )
+                .await;
+                hub.publish(
+                    "order.status_changed",
+                    serde_json::json!({
+                        "order_id": order_id,
+                        "status": "cancelled",
+                        "updated_at": Utc::now().timestamp_millis(),
+                    }),
+                )
+                .await;
+                if restored {
+                    hub.publish("stock.updated", serde_json::json!({})).await;
+                }
+                if let Some(ref bid) = browser_id {
+                    hub.publish(
+                        "customer.suspended",
+                        serde_json::json!({
+                            "browser_id": bid,
+                            "suspended_until": outcome.suspended_until,
+                            "suspend_category": "proof_rejection",
+                            "suspend_reason": suspend_reason,
+                        }),
+                    )
+                    .await;
+                }
+                push.notify_order(
+                    pool.get_ref(),
+                    order_id,
+                    "Pesanan Dibatalkan & Browser Ditangguhkan",
+                    suspend_reason,
+                    &format!("/order/{order_id}"),
+                    &format!("order-reject-{order_id}"),
+                )
+                .await;
+            } else {
+                sqlx::query(
+                    "UPDATE orders SET payment_status = 'rejected', proof_reject_reason = $2 WHERE id = $1",
+                )
+                .bind(order_id)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+
+                hub.publish(
+                    "payment.rejected",
+                    serde_json::json!({
+                        "order_id": order_id,
+                        "reject_reason": reason,
+                        "is_suspended": false,
+                        "count": outcome.count,
+                        "max_count": outcome.max_count,
+                    }),
+                )
+                .await;
+                push.notify_order(
+                    pool.get_ref(),
+                    order_id,
+                    "Bukti Pembayaran Ditolak",
+                    reason,
+                    &format!("/pay/{order_id}"),
+                    &format!("order-reject-{order_id}"),
+                )
+                .await;
+            }
+            reject_result = Some(outcome);
         }
         "start_cooking" => {
             if status != "waiting" || payment_status != "paid" {
@@ -1491,8 +1586,19 @@ pub async fn update_order_status(
         }
     }
 
+    #[derive(Serialize)]
+    struct StatusUpdateResp {
+        #[serde(flatten)]
+        order: OrderDto,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reject_result: Option<ProofRejectionOutcome>,
+    }
+
     let dto = build_order_dto(pool.get_ref(), Some(&r2), order_id).await?;
-    Ok(HttpResponse::Ok().json(dto))
+    Ok(HttpResponse::Ok().json(StatusUpdateResp {
+        order: dto,
+        reject_result,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3426,6 +3532,79 @@ pub async fn mark_dispute_sent(
     })))
 }
 
+#[post("/admin/disputes/{id}/complete-wa-refund")]
+pub async fn complete_wa_refund(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+    let dispute_id = path.into_inner();
+
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, (Uuid, String, String, String, i32)>(
+        "SELECT order_id, type::text, status::text, reason, amount_cents
+         FROM disputes WHERE id = $1 FOR UPDATE",
+    )
+    .bind(dispute_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Sengketa tidak ditemukan".into()))?;
+
+    let (order_id, kind, status, reason, amount_cents) = row;
+    if kind != "refund" || !matches!(reason.as_str(), "confirm_timeout" | "customer_cancel_15s") {
+        return Err(AppError::BadRequest(
+            "Aksi ini hanya untuk antrean refund timeout atau batal 15 detik".into(),
+        ));
+    }
+    if status == "resolved" || status == "rejected" {
+        return Err(AppError::BadRequest("Refund ini sudah diselesaikan".into()));
+    }
+
+    sqlx::query(
+        "UPDATE disputes
+         SET status = 'resolved',
+             refund_amount_cents = CASE WHEN refund_amount_cents > 0 THEN refund_amount_cents ELSE $2 END,
+             sent_at = COALESCE(sent_at, NOW()),
+             received_at = COALESCE(received_at, NOW()),
+             resolved_at = NOW(),
+             received_auto = FALSE
+         WHERE id = $1",
+    )
+    .bind(dispute_id)
+    .bind(amount_cents)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE orders SET refund_amount_cents = CASE WHEN refund_amount_cents > 0 THEN refund_amount_cents ELSE $2 END WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(amount_cents)
+    .execute(&mut *tx)
+    .await?;
+
+    reverse_order_commission_tx(&mut tx, order_id).await?;
+    tx.commit().await?;
+
+    hub.publish(
+        "dispute.updated",
+        serde_json::json!({
+            "dispute_id": dispute_id,
+            "order_id": order_id,
+            "status": "resolved",
+        }),
+    )
+    .await;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "status": "resolved",
+        "resolved_at": Utc::now().timestamp_millis(),
+    })))
+}
+
 // ============================================================
 // REVIEWS
 // ============================================================
@@ -3611,6 +3790,202 @@ pub async fn update_review(
 
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("Ulasan tidak ditemukan".into()));
+    }
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteReviewReq {
+    pub suspend_days: Option<i32>,
+    pub reason: Option<String>,
+}
+
+#[delete("/admin/reviews/{id}")]
+pub async fn delete_review_and_suspend(
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    path: web::Path<Uuid>,
+    body: Option<web::Json<DeleteReviewReq>>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+    let review_id = path.into_inner();
+    let payload = body.map(|b| b.into_inner()).unwrap_or_default();
+
+    let mut tx = pool.begin().await?;
+    let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT r.order_id, o.browser_id
+         FROM reviews r
+         JOIN orders o ON o.id = r.order_id
+         WHERE r.id = $1
+         FOR UPDATE OF r",
+    )
+    .bind(review_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((_order_id, browser_id)) = row else {
+        return Err(AppError::NotFound("Ulasan tidak ditemukan".into()));
+    };
+
+    sqlx::query("DELETE FROM reviews WHERE id = $1")
+        .bind(review_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let suspend_days = payload.suspend_days.unwrap_or(0).clamp(0, 3650);
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Pelanggaran etika ulasan / spam / kata kasar (S&K Pasal 7)");
+
+    let mut suspended_until_ms: Option<i64> = None;
+    if suspend_days > 0 {
+        if let Some(ref bid) = browser_id {
+            let until = Utc::now() + Duration::days(suspend_days as i64);
+            apply_browser_suspend_tx(&mut tx, bid, "review_abuse", until, reason).await?;
+            suspended_until_ms = Some(until.timestamp_millis());
+        }
+    }
+
+    tx.commit().await?;
+
+    hub.publish(
+        "review.deleted",
+        serde_json::json!({ "review_id": review_id }),
+    )
+    .await;
+
+    if let (Some(bid), Some(until_ms)) = (browser_id.as_ref(), suspended_until_ms) {
+        hub.publish(
+            "customer.suspended",
+            serde_json::json!({
+                "browser_id": bid,
+                "suspended_until": until_ms,
+                "suspend_category": "review_abuse",
+                "suspend_reason": reason,
+            }),
+        )
+        .await;
+    }
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "deleted": true,
+        "browser_suspended": suspended_until_ms.is_some(),
+        "suspended_until": suspended_until_ms,
+    })))
+}
+
+// ============================================================
+// BROWSER SUSPEND MANAGEMENT (STAFF & TESTING)
+// ============================================================
+
+#[get("/admin/suspends")]
+pub async fn list_admin_suspends(
+    req: HttpRequest,
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+    let current_bid = extract_browser_id(&req);
+
+    #[derive(sqlx::FromRow, Serialize)]
+    struct Row {
+        browser_id: String,
+        fictitious_order_count: i32,
+        unpaid_cancel_count: i32,
+        suspended_until: Option<i64>,
+        suspend_category: Option<String>,
+        suspend_reason: Option<String>,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
+        r#"
+        SELECT browser_id,
+               fictitious_order_count,
+               unpaid_cancel_count,
+               (EXTRACT(EPOCH FROM suspended_until) * 1000)::bigint AS suspended_until,
+               suspend_category,
+               suspend_reason
+        FROM browser_suspends
+        WHERE suspended_until IS NOT NULL AND suspended_until > NOW()
+        ORDER BY updated_at DESC
+        LIMIT 50
+        "#,
+    )
+    .fetch_all(pool.get_ref())
+    .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "current_browser_id": current_bid,
+        "items": rows,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ResetSuspendReq {
+    pub browser_id: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[post("/admin/suspends/reset")]
+pub async fn reset_admin_suspend(
+    req: HttpRequest,
+    user: AuthUser,
+    pool: web::Data<PgPool>,
+    hub: web::Data<RealtimeHub>,
+    body: Option<web::Json<ResetSuspendReq>>,
+) -> Result<HttpResponse, AppError> {
+    user.require_staff()?;
+    let payload = body.map(|b| b.into_inner()).unwrap_or_default();
+    let target_bid = payload
+        .browser_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_browser_id(&req));
+
+    if payload.all || target_bid.is_none() {
+        sqlx::query(
+            "UPDATE browser_suspends
+             SET fictitious_order_count = 0,
+                 unpaid_cancel_date = NULL,
+                 unpaid_cancel_count = 0,
+                 suspended_until = NULL,
+                 suspend_category = NULL,
+                 suspend_reason = NULL,
+                 updated_at = NOW()",
+        )
+        .execute(pool.get_ref())
+        .await?;
+        hub.publish("customer.unsuspended", serde_json::json!({ "all": true }))
+            .await;
+    } else if let Some(ref bid) = target_bid {
+        sqlx::query(
+            "UPDATE browser_suspends
+             SET fictitious_order_count = 0,
+                 unpaid_cancel_date = NULL,
+                 unpaid_cancel_count = 0,
+                 suspended_until = NULL,
+                 suspend_category = NULL,
+                 suspend_reason = NULL,
+                 updated_at = NOW()
+             WHERE browser_id = $1",
+        )
+        .bind(bid)
+        .execute(pool.get_ref())
+        .await?;
+        hub.publish(
+            "customer.unsuspended",
+            serde_json::json!({ "browser_id": bid }),
+        )
+        .await;
     }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))

@@ -36,7 +36,8 @@ impl UploadContext {
 
     pub fn max_bytes(&self) -> u64 {
         match self {
-            Self::MenuProduct(_) | Self::StoreQris(_) => 2 * 1024 * 1024,
+            Self::MenuProduct(_) => 5 * 1024 * 1024,
+            Self::StoreQris(_) => 2 * 1024 * 1024,
             Self::OrderProof(_) | Self::DisputeProof(_) => 5 * 1024 * 1024,
             Self::BillingProof(_) => 3 * 1024 * 1024,
         }
@@ -270,10 +271,10 @@ mod tests {
     fn validates_mime_and_size_per_context() {
         let id = Uuid::new_v4();
 
-        // Menu product: jpeg/png/webp up to 2MB
-        assert!(R2Service::validate_upload(UploadContext::MenuProduct(id), "image/webp", 1024).is_ok());
+        // Menu product: jpeg/png/webp up to 5MB
+        assert!(R2Service::validate_upload(UploadContext::MenuProduct(id), "image/webp", 5 * 1024 * 1024).is_ok());
         assert!(R2Service::validate_upload(UploadContext::MenuProduct(id), "application/pdf", 1024).is_err());
-        assert!(R2Service::validate_upload(UploadContext::MenuProduct(id), "image/jpeg", 2 * 1024 * 1024 + 1).is_err());
+        assert!(R2Service::validate_upload(UploadContext::MenuProduct(id), "image/jpeg", 5 * 1024 * 1024 + 1).is_err());
 
         // Store QRIS: jpeg/png/webp up to 2MB
         assert!(R2Service::validate_upload(UploadContext::StoreQris(id), "image/png", 512 * 1024).is_ok());
