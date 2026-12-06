@@ -295,33 +295,51 @@ async fn auto_confirm_refunds(pool: &PgPool, hub: &RealtimeHub) -> Result<(), sq
     Ok(())
 }
 
-/// Handles platform commission reversal for a refunded order once the refund payout is verified (`sent_at IS NOT NULL`) and resolved.
-/// - If the order's billing was trial-waived (Rp 0), marks `is_reversed = TRUE` so no credit is generated later.
-/// - For real billed orders (whether the original daily billing is `pending`, `overdue`, or `paid`),
-///   leaves `is_reversed = FALSE` so the reversal credit is applied in the next daily billing (`generate_billing_for_period`)
-///   without mutating previously generated daily invoices.
+/// Immediately cancels platform commission for a refunded order so it is never carried over to the next day:
+/// - Marks `billing_line_items.is_reversed = TRUE`, sets `net_fee_cents = 0`, and records `reversal_cents`.
+/// - Deducts the reversed fee directly from the parent `weekly_billings` invoice if it is not trial-waived.
 pub async fn reverse_order_commission_tx(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let bli = sqlx::query_as::<_, (Uuid, bool)>(
+    let bli = sqlx::query_as::<_, (Uuid, Uuid, i32, bool)>(
         r#"
-        SELECT bli.id, wb.is_trial_waived
+        SELECT bli.id, bli.billing_id, bli.fee_cents, wb.is_trial_waived
         FROM billing_line_items bli
         JOIN weekly_billings wb ON wb.id = bli.billing_id
         WHERE bli.order_id = $1 AND bli.is_reversed = FALSE
+        FOR UPDATE OF bli
         "#,
     )
     .bind(order_id)
     .fetch_optional(&mut **tx)
     .await?;
 
-    if let Some((bli_id, is_trial_waived)) = bli {
-        if is_trial_waived {
-            sqlx::query("UPDATE billing_line_items SET is_reversed = TRUE WHERE id = $1")
-                .bind(bli_id)
-                .execute(&mut **tx)
-                .await?;
+    if let Some((bli_id, billing_id, fee_cents, is_trial_waived)) = bli {
+        let rev = if is_trial_waived { 0 } else { fee_cents };
+        sqlx::query(
+            "UPDATE billing_line_items
+             SET is_reversed = TRUE,
+                 reversal_cents = $2,
+                 net_fee_cents = 0
+             WHERE id = $1",
+        )
+        .bind(bli_id)
+        .bind(rev)
+        .execute(&mut **tx)
+        .await?;
+
+        if !is_trial_waived && fee_cents > 0 {
+            sqlx::query(
+                "UPDATE weekly_billings
+                 SET reversal_cents = reversal_cents + $2,
+                     net_fee_cents = GREATEST(0, net_fee_cents - $2)
+                 WHERE id = $1",
+            )
+            .bind(billing_id)
+            .bind(fee_cents)
+            .execute(&mut **tx)
+            .await?;
         }
     }
 
@@ -440,10 +458,18 @@ pub async fn generate_billing_for_period(
         SELECT o.id, COALESCE(SUM(ol.qty), 0)::bigint AS total_qty
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
-        WHERE (o.status = 'done' OR o.done_at IS NOT NULL)
+        WHERE o.status = 'done'
+          AND o.canceled = FALSE
+          AND o.refund_amount_cents = 0
           AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
           AND o.billing_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM disputes d
+              WHERE d.order_id = o.id
+                AND d.type = 'refund'
+                AND d.status IN ('approved', 'resolved')
+          )
         GROUP BY o.id
         "#,
     )
@@ -452,73 +478,19 @@ pub async fn generate_billing_for_period(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Check refund reversals whose transfer has been verified (`sent_at IS NOT NULL`) for previously billed orders.
-    // These apply to the next daily billing cycle without mutating prior days' invoices.
-    let reversals = sqlx::query_as::<_, (Uuid, i32)>(
-        r#"
-        SELECT bli.id, bli.fee_cents
-        FROM disputes d
-        JOIN billing_line_items bli ON bli.order_id = d.order_id
-        JOIN weekly_billings orig_wb ON orig_wb.id = bli.billing_id
-        WHERE d.type = 'refund'
-          AND d.sent_at IS NOT NULL
-          AND d.status IN ('approved', 'resolved')
-          AND orig_wb.is_trial_waived = FALSE
-          AND orig_wb.period_end < $1
-          AND (d.sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $2
-          AND bli.is_reversed = FALSE
-        "#,
-    )
-    .bind(period_start)
-    .bind(period_end)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if orders.is_empty() && reversals.is_empty() {
+    if orders.is_empty() {
         tx.rollback().await?;
         return Ok(None);
     }
 
-    let resolved_refund_order_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT order_id FROM disputes
-         WHERE type = 'refund'
-           AND sent_at IS NOT NULL
-           AND status IN ('approved', 'resolved')
-           AND (sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1",
-    )
-    .bind(period_end)
-    .fetch_all(&mut *tx)
-    .await?;
-
     let mut gross_fee: i32 = 0;
-    let mut same_period_reversal: i32 = 0;
-    let mut items_to_insert: Vec<(Uuid, i32, bool, i32, bool)> = Vec::with_capacity(orders.len());
+    let mut items_to_insert: Vec<(Uuid, i32, bool, i32)> = Vec::with_capacity(orders.len());
     for (order_id, qty64) in &orders {
         let qty = *qty64 as i32;
         let is_free = qty > PLATFORM_FREE_THRESHOLD_QTY;
         let fee = calculate_platform_fee_cents("qr", qty, false);
-        let is_reversed = !is_free && resolved_refund_order_ids.contains(order_id);
         gross_fee += fee;
-        if is_reversed {
-            same_period_reversal += fee;
-        }
-        items_to_insert.push((*order_id, qty, is_free, fee, is_reversed));
-    }
-
-    let mut total_reversal: i32 = same_period_reversal;
-    if !is_trial {
-        for (bli_id, orig_fee) in &reversals {
-            total_reversal += *orig_fee;
-            sqlx::query(
-                "UPDATE billing_line_items
-                 SET is_reversed = TRUE, reversal_cents = $1, net_fee_cents = fee_cents - $1
-                 WHERE id = $2",
-            )
-            .bind(*orig_fee)
-            .bind(*bli_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        items_to_insert.push((*order_id, qty, is_free, fee));
     }
 
     let billing_id = Uuid::new_v4();
@@ -536,44 +508,33 @@ pub async fn generate_billing_for_period(
         .bind(billing_id)
         .bind(period_start)
         .bind(period_end)
-        .bind(gross_fee - same_period_reversal)
+        .bind(gross_fee)
         .execute(&mut *tx)
         .await?;
     } else {
-        let net_fee = gross_fee - total_reversal;
         sqlx::query(
             r#"
             INSERT INTO weekly_billings (
               id, period_start, period_end, gross_fee_cents, reversal_cents, net_fee_cents,
               status, is_trial_waived, simulated_fee_cents
-            ) VALUES ($1, $2, $3, $4, $5, $6, 'pending', FALSE, $4)
+            ) VALUES ($1, $2, $3, $4, 0, $4, 'pending', FALSE, $4)
             "#,
         )
         .bind(billing_id)
         .bind(period_start)
         .bind(period_end)
         .bind(gross_fee)
-        .bind(total_reversal)
-        .bind(net_fee)
         .execute(&mut *tx)
         .await?;
     }
 
-    for (order_id, qty, is_free, fee, is_reversed) in items_to_insert {
+    for (order_id, qty, is_free, fee) in items_to_insert {
         let effective_fee = if is_trial { 0 } else { fee };
-        let rev = if is_trial {
-            0
-        } else if is_reversed {
-            effective_fee
-        } else {
-            0
-        };
-        let item_net = effective_fee - rev;
         sqlx::query(
             r#"
             INSERT INTO billing_line_items (
               billing_id, order_id, total_qty, is_free, fee_cents, is_reversed, reversal_cents, net_fee_cents
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ) VALUES ($1, $2, $3, $4, $5, FALSE, 0, $5)
             "#,
         )
         .bind(billing_id)
@@ -581,9 +542,6 @@ pub async fn generate_billing_for_period(
         .bind(qty)
         .bind(is_free)
         .bind(effective_fee)
-        .bind(is_reversed)
-        .bind(rev)
-        .bind(item_net)
         .execute(&mut *tx)
         .await?;
 

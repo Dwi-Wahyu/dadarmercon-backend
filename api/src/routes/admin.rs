@@ -676,7 +676,7 @@ pub async fn list_admin_orders(
             COUNT(*) FILTER (WHERE o.status = 'cancelled')::bigint AS cancelled_count,
             COALESCE(SUM(CASE WHEN o.refund_amount_cents > 0 THEN o.total_cents - o.refund_amount_cents ELSE o.total_cents - o.platform_fee_cents END) FILTER (WHERE o.status = 'done'), 0)::bigint AS revenue_cents,
             COALESCE(SUM(ol_agg.hpp) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS'), 0)::bigint AS cogs_cost_cents,
-            COALESCE(SUM(CASE WHEN o.status = 'done' AND o.source = 'qr' THEN (CASE WHEN ol_agg.qty > 5 THEN 0 ELSE ol_agg.qty * 500 END) ELSE 0 END), 0)::bigint AS sim_fee_cents,
+            COALESCE(SUM(CASE WHEN o.status = 'done' AND o.refund_amount_cents = 0 AND o.source = 'qr' THEN (CASE WHEN ol_agg.qty > 5 THEN 0 ELSE ol_agg.qty * 500 END) ELSE 0 END), 0)::bigint AS sim_fee_cents,
             COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'COGS')::bigint AS cogs_orders_count,
             COUNT(*) FILTER (WHERE o.status = 'done' AND o.profit_mode = 'DAILY_PURCHASE')::bigint AS daily_purchase_orders_count
         FROM orders o
@@ -999,7 +999,7 @@ pub async fn export_admin_orders_xlsx(
     for r in &order_rows {
         let dt = r.created_wib.date();
         let entry = day_map.entry(dt).or_default();
-        if r.status == "done" {
+        if r.status == "done" && r.refund_amount_cents == 0 {
             let net_rev = owner_net_revenue_cents(
                 r.total_cents,
                 r.platform_fee_cents,
@@ -1187,7 +1187,7 @@ pub async fn export_admin_orders_xlsx(
 
         let mut r_idx: u32 = 1;
         for (idx, r) in order_rows.iter().enumerate() {
-            let is_done = r.status == "done";
+            let is_done = r.status == "done" && r.refund_amount_cents == 0;
             let is_dp = r.profit_mode == "DAILY_PURCHASE";
             let loc = match r.fulfillment.as_str() {
                 "delivery" if !r.table_id.is_empty() => format!("Antar ke Meja ({})", r.table_id),
@@ -1441,6 +1441,7 @@ pub async fn update_order_status(
                 .await?;
 
                 let restored = restore_order_stock_tx(&mut tx, order_id).await?;
+                reverse_order_commission_tx(&mut tx, order_id).await?;
                 tx.commit().await?;
 
                 hub.publish(
@@ -1751,6 +1752,7 @@ pub async fn update_order_status(
                 None
             };
 
+            reverse_order_commission_tx(&mut tx, order_id).await?;
             tx.commit().await?;
 
             let updated_at = Utc::now().timestamp_millis();
@@ -3676,7 +3678,7 @@ pub async fn update_dispute(
             }
         }
 
-        if target_status == "resolved" {
+        if target_status == "approved" || target_status == "resolved" {
             reverse_order_commission_tx(&mut tx, order_id).await?;
         }
     }
@@ -3734,6 +3736,7 @@ pub async fn mark_dispute_sent(
     user.require_owner()?;
     let dispute_id = path.into_inner();
 
+    let mut tx = pool.begin().await?;
     let order_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE disputes
          SET sent_at = COALESCE(sent_at, NOW())
@@ -3741,7 +3744,7 @@ pub async fn mark_dispute_sent(
          RETURNING order_id",
     )
     .bind(dispute_id)
-    .fetch_optional(pool.get_ref())
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some(order_id) = order_id else {
@@ -3749,6 +3752,9 @@ pub async fn mark_dispute_sent(
             "Refund tidak ditemukan atau belum dalam status Kirim Dana".into(),
         ));
     };
+
+    reverse_order_commission_tx(&mut tx, order_id).await?;
+    tx.commit().await?;
 
     hub.publish(
         "dispute.updated",

@@ -50,16 +50,24 @@ pub async fn get_superadmin_analytics(
     let fee_per_qty = FIXED_FEE_PER_QTY;
     let free_threshold = FIXED_FREE_THRESHOLD_QTY;
 
-    // Live calculation for today's unbilled done orders
+    // Live calculation for today's unbilled done orders (excluding cancelled/refunded orders)
     let today_orders = sqlx::query_as::<_, (Uuid, i64)>(
         r#"
         SELECT o.id, COALESCE(SUM(ol.qty), 0)::bigint AS total_qty
         FROM orders o
         JOIN order_lines ol ON ol.order_id = o.id
-        WHERE (o.status = 'done' OR o.done_at IS NOT NULL)
+        WHERE o.status = 'done'
+          AND o.canceled = FALSE
+          AND o.refund_amount_cents = 0
           AND o.source = 'qr'
           AND (o.created_at AT TIME ZONE 'Asia/Jakarta')::date = $1
           AND o.billing_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM disputes d
+              WHERE d.order_id = o.id
+                AND d.type = 'refund'
+                AND d.status IN ('approved', 'resolved')
+          )
         GROUP BY o.id
         "#,
     )
@@ -67,55 +75,15 @@ pub async fn get_superadmin_analytics(
     .fetch_all(pool.get_ref())
     .await?;
 
-    let today_verified_refund_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT order_id FROM disputes
-         WHERE type = 'refund'
-           AND sent_at IS NOT NULL
-           AND status IN ('approved', 'resolved')
-           AND (sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1",
-    )
-    .bind(today)
-    .fetch_all(pool.get_ref())
-    .await?;
-
     let mut today_simulated_fee: i64 = 0;
-    let mut today_same_day_reversal: i64 = 0;
-    for (oid, qty64) in &today_orders {
+    for (_oid, qty64) in &today_orders {
         let qty = *qty64 as i32;
         if qty <= free_threshold {
-            let fee = (qty * fee_per_qty) as i64;
-            today_simulated_fee += fee;
-            if today_verified_refund_ids.contains(oid) {
-                today_same_day_reversal += fee;
-            }
+            today_simulated_fee += (qty * fee_per_qty) as i64;
         }
     }
     let today_effective_fee: i64 = if is_trial { 0 } else { today_simulated_fee };
-
-    // Refund reversals verified (`sent_at IS NOT NULL`) for prior days' billings + same-day verified refunds
-    let today_reversal: i64 = if is_trial {
-        0
-    } else {
-        let prior_reversal: i64 = sqlx::query_scalar(
-            r#"
-            SELECT COALESCE(SUM(bli.fee_cents), 0)::bigint
-            FROM disputes d
-            JOIN billing_line_items bli ON bli.order_id = d.order_id
-            JOIN weekly_billings orig_wb ON orig_wb.id = bli.billing_id
-            WHERE d.type = 'refund'
-              AND d.sent_at IS NOT NULL
-              AND d.status IN ('approved', 'resolved')
-              AND orig_wb.is_trial_waived = FALSE
-              AND orig_wb.period_end < $1
-              AND (d.sent_at AT TIME ZONE 'Asia/Jakarta')::date <= $1
-              AND bli.is_reversed = FALSE
-            "#,
-        )
-        .bind(today)
-        .fetch_one(pool.get_ref())
-        .await?;
-        prior_reversal + today_same_day_reversal
-    };
+    let today_reversal: i64 = 0;
 
     // Outstanding billings (pending + overdue, excluding trial-waived)
     let (outstanding_fee, pending_count, overdue_count): (i64, i64, i64) = sqlx::query_as(
