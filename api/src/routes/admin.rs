@@ -153,6 +153,7 @@ pub struct UpdateConfigReq {
 pub async fn update_config(
     user: AuthUser,
     pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
     hub: web::Data<RealtimeHub>,
     body: web::Json<UpdateConfigReq>,
 ) -> Result<HttpResponse, AppError> {
@@ -220,7 +221,8 @@ pub async fn update_config(
         }
     }
     if let Some(ref key) = body.qris_image_key {
-        if !key.trim().is_empty() && !key.trim().starts_with("qris/") {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && !r2.matches_prefix(trimmed, "qris/") {
             return Err(AppError::BadRequest("object_key QRIS tidak valid".into()));
         }
     }
@@ -2215,7 +2217,7 @@ pub async fn update_menu_item(
     }
     if let Some(ref key) = body.image_object_key {
         let expected_prefix = format!("menu/{id}/");
-        if !key.is_empty() && !key.starts_with(&expected_prefix) {
+        if !key.is_empty() && !r2.matches_prefix(key, &expected_prefix) {
             return Err(AppError::BadRequest("object_key foto menu tidak valid".into()));
         }
     }

@@ -499,6 +499,7 @@ pub struct MarkPaidReq {
 pub async fn mark_billing_paid(
     user: AuthUser,
     pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
     path: web::Path<Uuid>,
     body: web::Json<MarkPaidReq>,
 ) -> Result<HttpResponse, AppError> {
@@ -509,7 +510,7 @@ pub async fn mark_billing_paid(
         let trimmed = key.trim();
         if !trimmed.is_empty() {
             let expected_prefix = format!("billing/{billing_id}/");
-            if !trimmed.starts_with(&expected_prefix) {
+            if !r2.matches_prefix(trimmed, &expected_prefix) {
                 return Err(AppError::BadRequest(
                     "object_key bukti billing tidak valid".into(),
                 ));

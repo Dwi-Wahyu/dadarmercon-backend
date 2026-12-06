@@ -161,6 +161,11 @@ impl R2Service {
         }
     }
 
+    pub fn matches_prefix(&self, object_key: &str, raw_prefix: &str) -> bool {
+        let expected = self.prefixed_key(raw_prefix);
+        object_key.starts_with(&expected)
+    }
+
     pub fn is_configured(&self) -> bool {
         self.client.is_some()
     }
@@ -368,5 +373,7 @@ mod tests {
         let svc = R2Service::new(&cfg);
         assert!(svc.is_configured());
         assert_eq!(svc.prefixed_key("proofs/orders/1/a.jpg"), "staging/proofs/orders/1/a.jpg");
+        assert!(svc.matches_prefix("staging/proofs/orders/1/a.jpg", "proofs/orders/1/"));
+        assert!(!svc.matches_prefix("proofs/orders/1/a.jpg", "proofs/orders/1/"));
     }
 }

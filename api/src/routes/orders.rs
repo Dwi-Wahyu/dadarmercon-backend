@@ -1426,6 +1426,7 @@ pub struct ConfirmProofReq {
 #[post("/orders/{id}/proof/confirm")]
 pub async fn confirm_proof(
     pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
     hub: web::Data<RealtimeHub>,
     push: web::Data<PushService>,
     path: web::Path<Uuid>,
@@ -1433,7 +1434,7 @@ pub async fn confirm_proof(
 ) -> Result<HttpResponse, AppError> {
     let order_id = path.into_inner();
     let expected_prefix = format!("proofs/orders/{order_id}/");
-    if !body.object_key.starts_with(&expected_prefix) {
+    if !r2.matches_prefix(&body.object_key, &expected_prefix) {
         return Err(AppError::BadRequest("object_key tidak sesuai dengan order".into()));
     }
 
@@ -1552,6 +1553,7 @@ fn default_reason_label(kind: &str, reason: &str) -> &'static str {
 #[post("/orders/{id}/disputes")]
 pub async fn create_dispute(
     pool: web::Data<PgPool>,
+    r2: web::Data<R2Service>,
     hub: web::Data<RealtimeHub>,
     push: web::Data<PushService>,
     path: web::Path<Uuid>,
@@ -1589,7 +1591,7 @@ pub async fn create_dispute(
 
     let expected_prefix = format!("proofs/disputes/{order_id}/");
     for k in &keys {
-        if !k.starts_with(&expected_prefix) {
+        if !r2.matches_prefix(k, &expected_prefix) {
             return Err(AppError::BadRequest("object_key bukti sengketa tidak valid".into()));
         }
     }
