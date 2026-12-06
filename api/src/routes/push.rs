@@ -51,13 +51,14 @@ pub async fn subscribe_push(
 
     sqlx::query(
         r#"
-        INSERT INTO push_subscriptions (user_id, order_id, endpoint, p256dh, auth)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO push_subscriptions (user_id, order_id, endpoint, p256dh, auth, updated_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
         ON CONFLICT (endpoint) DO UPDATE SET
           user_id = COALESCE(EXCLUDED.user_id, push_subscriptions.user_id),
           order_id = COALESCE(EXCLUDED.order_id, push_subscriptions.order_id),
           p256dh = EXCLUDED.p256dh,
-          auth = EXCLUDED.auth
+          auth = EXCLUDED.auth,
+          updated_at = NOW()
         "#,
     )
     .bind(user_id)

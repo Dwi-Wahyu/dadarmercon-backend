@@ -595,6 +595,13 @@ pub async fn restore_order_stock_tx(
 }
 
 pub async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &str) -> Result<bool, AppError> {
+    is_store_open_exec(&mut **tx, open_mode).await
+}
+
+async fn is_store_open_exec<'e, E>(exec: E, open_mode: &str) -> Result<bool, AppError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     match open_mode {
         "open" => Ok(true),
         "closed" => Ok(false),
@@ -605,7 +612,7 @@ pub async fn is_store_open_tx(tx: &mut Transaction<'_, Postgres>, open_mode: &st
                 "SELECT is_closed, open_time, close_time FROM business_hours WHERE day_of_week = $1",
             )
             .bind(dow)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(exec)
             .await?;
 
             let Some((is_closed, Some(open_t), Some(close_t))) = row else {
@@ -639,8 +646,8 @@ async fn generate_short_ref_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Str
     Ok(format!("DM-{date_part}-{tail:06}"))
 }
 
-async fn validate_booking_slot_tx(
-    tx: &mut Transaction<'_, Postgres>,
+async fn validate_booking_slot(
+    pool: &PgPool,
     open_mode: &str,
     fulfillment: &str,
     booking: &BookingInput,
@@ -688,7 +695,7 @@ async fn validate_booking_slot_tx(
         "SELECT is_closed, open_time, close_time FROM business_hours WHERE day_of_week = $1",
     )
     .bind(dow)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(pool)
     .await?;
 
     let is_today_override_open =
@@ -772,16 +779,14 @@ pub async fn insert_order_tx(
         }
     }
 
-    let mut tx = pool.begin().await?;
-
     let (open_mode, pay_window_mins, prep_mins, profit_mode): (String, i32, i32, String) = sqlx::query_as(
         "SELECT open_mode, pay_window_minutes, prep_minutes, profit_mode FROM store_config LIMIT 1",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(pool)
     .await?;
 
     let is_booking = booking.is_some_and(|b| b.is_scheduled_booking);
-    if source == "qr" && !is_booking && !is_store_open_tx(&mut tx, &open_mode).await? {
+    if source == "qr" && !is_booking && !is_store_open_exec(pool, &open_mode).await? {
         return Err(AppError::Unprocessable(
             "Kedai sedang tutup saat ini".into(),
             "STORE_CLOSED",
@@ -789,7 +794,7 @@ pub async fn insert_order_tx(
     }
 
     let validated_booking = if let Some(b) = booking {
-        validate_booking_slot_tx(&mut tx, &open_mode, fulfillment, b).await?
+        validate_booking_slot(pool, &open_mode, fulfillment, b).await?
     } else {
         None
     };
@@ -798,7 +803,7 @@ pub async fn insert_order_tx(
         None => (false, None, None),
     };
 
-    // Lock involved menu items and addons in deterministic UUID order to prevent race conditions
+    // Collect distinct item IDs before starting the write transaction to minimize row-lock duration
     let mut menu_id_set = BTreeSet::new();
     let mut addon_id_set = BTreeSet::new();
     for l in lines_in {
@@ -810,8 +815,10 @@ pub async fn insert_order_tx(
             addon_id_set.insert(*aid);
         }
     }
+    let menu_ids_vec: Vec<Uuid> = menu_id_set.iter().copied().collect();
+    let addon_ids_vec: Vec<Uuid> = addon_id_set.iter().copied().collect();
 
-    struct LockedMenu {
+    struct LoadedMenu {
         slug: String,
         name: String,
         price_cents: i32,
@@ -820,7 +827,7 @@ pub async fn insert_order_tx(
         track_daily_stock: bool,
         hpp_cents: i32,
     }
-    struct LockedAddon {
+    struct LoadedAddon {
         slug: String,
         name: String,
         price_cents: i32,
@@ -831,86 +838,107 @@ pub async fn insert_order_tx(
         hpp_cents: i32,
     }
 
-    let mut menu_map: HashMap<Uuid, LockedMenu> = HashMap::new();
-    for mid in &menu_id_set {
-        type Row = (String, String, i32, bool, Option<i32>, bool, bool);
-        let row = sqlx::query_as::<_, Row>(
-            "SELECT slug, name, price_cents, available, stock, track_daily_stock, is_archived
-             FROM menu_items WHERE id = $1 FOR UPDATE",
-        )
-        .bind(*mid)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Menu tidak ditemukan".into()))?;
+    type MenuRow = (Uuid, String, String, i32, bool, Option<i32>, bool, bool);
+    let menu_rows = sqlx::query_as::<_, MenuRow>(
+        "SELECT id, slug, name, price_cents, available, stock, track_daily_stock, is_archived
+         FROM menu_items WHERE id = ANY($1)",
+    )
+    .bind(&menu_ids_vec)
+    .fetch_all(pool)
+    .await?;
 
-        if row.6 {
-            return Err(AppError::Unprocessable(
-                format!("Menu '{}' sudah tidak tersedia", row.1),
-                "MENU_UNAVAILABLE",
-            ));
-        }
+    let menu_hpp_rows = sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT DISTINCT ON (menu_item_id) menu_item_id, hpp_cents
+         FROM product_costs
+         WHERE menu_item_id = ANY($1)
+         ORDER BY menu_item_id, effective_from DESC",
+    )
+    .bind(&menu_ids_vec)
+    .fetch_all(pool)
+    .await?;
+    let menu_hpp_map: HashMap<Uuid, i32> = menu_hpp_rows.into_iter().collect();
 
-        let hpp: i32 = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT hpp_cents FROM product_costs WHERE menu_item_id = $1 ORDER BY effective_from DESC LIMIT 1), 0)",
-        )
-        .bind(*mid)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        menu_map.insert(
-            *mid,
-            LockedMenu {
-                slug: row.0,
-                name: row.1,
-                price_cents: row.2,
-                available: row.3,
-                stock: row.4,
-                track_daily_stock: row.5,
-                hpp_cents: hpp,
-            },
-        );
-    }
-
-    let mut addon_map: HashMap<Uuid, LockedAddon> = HashMap::new();
-    for aid in &addon_id_set {
-        type Row = (String, String, i32, bool, Option<i32>, bool, Option<String>, bool);
-        let row = sqlx::query_as::<_, Row>(
-            "SELECT slug, name, price_cents, available, stock, track_daily_stock, shared_stock_role, is_archived
-             FROM addons WHERE id = $1 FOR UPDATE",
-        )
-        .bind(*aid)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Add-on tidak ditemukan".into()))?;
-
+    let mut menu_map: HashMap<Uuid, LoadedMenu> = HashMap::with_capacity(menu_rows.len());
+    for row in menu_rows {
         if row.7 {
             return Err(AppError::Unprocessable(
-                format!("Add-on '{}' sudah tidak tersedia", row.1),
+                format!("Menu '{}' sudah tidak tersedia", row.2),
                 "MENU_UNAVAILABLE",
             ));
         }
-
-        let hpp: i32 = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT hpp_cents FROM addon_costs WHERE addon_id = $1 ORDER BY effective_from DESC LIMIT 1), 0)",
-        )
-        .bind(*aid)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        addon_map.insert(
-            *aid,
-            LockedAddon {
-                slug: row.0,
-                name: row.1,
-                price_cents: row.2,
-                available: row.3,
-                stock: row.4,
-                track_daily_stock: row.5,
-                shared_stock_role: row.6,
-                hpp_cents: hpp,
+        menu_map.insert(
+            row.0,
+            LoadedMenu {
+                slug: row.1,
+                name: row.2,
+                price_cents: row.3,
+                available: row.4,
+                stock: row.5,
+                track_daily_stock: row.6,
+                hpp_cents: *menu_hpp_map.get(&row.0).unwrap_or(&0),
             },
         );
     }
+    for mid in &menu_ids_vec {
+        if !menu_map.contains_key(mid) {
+            return Err(AppError::NotFound("Menu tidak ditemukan".into()));
+        }
+    }
+
+    let mut addon_map: HashMap<Uuid, LoadedAddon> = HashMap::new();
+    if !addon_ids_vec.is_empty() {
+        type AddonRow = (Uuid, String, String, i32, bool, Option<i32>, bool, Option<String>, bool);
+        let addon_rows = sqlx::query_as::<_, AddonRow>(
+            "SELECT id, slug, name, price_cents, available, stock, track_daily_stock, shared_stock_role, is_archived
+             FROM addons WHERE id = ANY($1)",
+        )
+        .bind(&addon_ids_vec)
+        .fetch_all(pool)
+        .await?;
+
+        let addon_hpp_rows = sqlx::query_as::<_, (Uuid, i32)>(
+            "SELECT DISTINCT ON (addon_id) addon_id, hpp_cents
+             FROM addon_costs
+             WHERE addon_id = ANY($1)
+             ORDER BY addon_id, effective_from DESC",
+        )
+        .bind(&addon_ids_vec)
+        .fetch_all(pool)
+        .await?;
+        let addon_hpp_map: HashMap<Uuid, i32> = addon_hpp_rows.into_iter().collect();
+
+        for row in addon_rows {
+            if row.8 {
+                return Err(AppError::Unprocessable(
+                    format!("Add-on '{}' sudah tidak tersedia", row.2),
+                    "MENU_UNAVAILABLE",
+                ));
+            }
+            addon_map.insert(
+                row.0,
+                LoadedAddon {
+                    slug: row.1,
+                    name: row.2,
+                    price_cents: row.3,
+                    available: row.4,
+                    stock: row.5,
+                    track_daily_stock: row.6,
+                    shared_stock_role: row.7,
+                    hpp_cents: *addon_hpp_map.get(&row.0).unwrap_or(&0),
+                },
+            );
+        }
+        for aid in &addon_ids_vec {
+            if !addon_map.contains_key(aid) {
+                return Err(AppError::NotFound("Add-on tidak ditemukan".into()));
+            }
+        }
+    }
+
+    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
 
     struct ResolvedLine {
         variant_key: String,
@@ -1018,66 +1046,6 @@ pub async fn insert_order_tx(
         ));
     }
 
-    // Deduct stock atomically
-    let mut any_stock_changed = false;
-    for (mid, needed) in &usage.menu {
-        if let Some(cur) = menu_map[mid].stock {
-            let next = (cur - *needed).max(0);
-            let sold_out = next <= 0;
-            sqlx::query(
-                "UPDATE menu_items
-                 SET stock = $2,
-                     available = CASE WHEN $3 THEN FALSE ELSE available END,
-                     sold_out_auto = CASE WHEN $3 THEN TRUE ELSE sold_out_auto END
-                 WHERE id = $1",
-            )
-            .bind(*mid)
-            .bind(next)
-            .bind(sold_out)
-            .execute(&mut *tx)
-            .await?;
-            any_stock_changed = true;
-        }
-    }
-    for (aid, needed) in &usage.addon {
-        if let Some(cur) = addon_map[aid].stock {
-            let next = (cur - *needed).max(0);
-            let sold_out = next <= 0;
-            sqlx::query(
-                "UPDATE addons
-                 SET stock = $2,
-                     available = CASE WHEN $3 THEN FALSE ELSE available END,
-                     sold_out_auto = CASE WHEN $3 THEN TRUE ELSE sold_out_auto END
-                 WHERE id = $1",
-            )
-            .bind(*aid)
-            .bind(next)
-            .bind(sold_out)
-            .execute(&mut *tx)
-            .await?;
-            any_stock_changed = true;
-        }
-    }
-
-    // Generate daily queue number under advisory lock
-    sqlx::query("SELECT pg_advisory_xact_lock(99887766)")
-        .execute(&mut *tx)
-        .await?;
-
-    let queue_number: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(queue_number), 0) + 1 FROM orders
-         WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let ref_code = generate_short_ref_tx(&mut tx).await?;
-    let qris_payload: Option<String> = None;
-
-    let is_trial: bool = sqlx::query_scalar("SELECT is_trial FROM platform_config LIMIT 1")
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(false);
     let platform_fee_cents = calculate_platform_fee_cents(source, total_qty, is_trial);
     let total_cents = subtotal_cents + platform_fee_cents;
 
@@ -1100,6 +1068,23 @@ pub async fn insert_order_tx(
     let order_id = Uuid::new_v4();
     let pay_by = Utc::now() + Duration::minutes(pay_window_mins as i64);
     let stock_json = serde_json::to_value(&usage).ok();
+
+    let mut tx = pool.begin().await?;
+
+    // Generate daily queue number under advisory lock
+    sqlx::query("SELECT pg_advisory_xact_lock(99887766)")
+        .execute(&mut *tx)
+        .await?;
+
+    let queue_number: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(queue_number), 0) + 1 FROM orders
+         WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let ref_code = generate_short_ref_tx(&mut tx).await?;
+    let qris_payload: Option<String> = None;
 
     sqlx::query(
         r#"
@@ -1176,6 +1161,96 @@ pub async fn insert_order_tx(
             .bind(aprice)
             .execute(&mut *tx)
             .await?;
+        }
+    }
+
+    // Deduct tracked stock atomically at the end of the transaction so row locks are held minimally
+    let mut any_stock_changed = false;
+    let mut menu_deduct_ids: Vec<Uuid> = usage.menu.keys().copied().collect();
+    menu_deduct_ids.sort();
+    for mid in menu_deduct_ids {
+        let needed = usage.menu[&mid];
+        if menu_map[&mid].stock.is_some() && needed > 0 {
+            let res = sqlx::query(
+                "UPDATE menu_items
+                 SET stock = stock - $2,
+                     available = CASE WHEN stock - $2 <= 0 THEN FALSE ELSE available END,
+                     sold_out_auto = CASE WHEN stock - $2 <= 0 THEN TRUE ELSE sold_out_auto END
+                 WHERE id = $1 AND is_archived = FALSE AND available = TRUE AND stock IS NOT NULL AND stock >= $2",
+            )
+            .bind(mid)
+            .bind(needed)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                let cur = sqlx::query_as::<_, (String, bool, Option<i32>)>(
+                    "SELECT name, available, stock FROM menu_items WHERE id = $1",
+                )
+                .bind(mid)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((name, avail, Some(s))) = cur {
+                    if !avail {
+                        return Err(AppError::Unprocessable(
+                            format!("Menu '{name}' sedang habis"),
+                            "MENU_UNAVAILABLE",
+                        ));
+                    }
+                    return Err(AppError::Unprocessable(
+                        format!("Stok tidak cukup: {name} (sisa {})", s.max(0)),
+                        "INSUFFICIENT_STOCK",
+                    ));
+                }
+                return Err(AppError::Unprocessable(
+                    format!("Menu '{}' sedang habis", menu_map[&mid].name),
+                    "MENU_UNAVAILABLE",
+                ));
+            }
+            any_stock_changed = true;
+        }
+    }
+
+    let mut addon_deduct_ids: Vec<Uuid> = usage.addon.keys().copied().collect();
+    addon_deduct_ids.sort();
+    for aid in addon_deduct_ids {
+        let needed = usage.addon[&aid];
+        if addon_map[&aid].stock.is_some() && needed > 0 {
+            let res = sqlx::query(
+                "UPDATE addons
+                 SET stock = stock - $2,
+                     available = CASE WHEN stock - $2 <= 0 THEN FALSE ELSE available END,
+                     sold_out_auto = CASE WHEN stock - $2 <= 0 THEN TRUE ELSE sold_out_auto END
+                 WHERE id = $1 AND is_archived = FALSE AND available = TRUE AND stock IS NOT NULL AND stock >= $2",
+            )
+            .bind(aid)
+            .bind(needed)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                let cur = sqlx::query_as::<_, (String, bool, Option<i32>)>(
+                    "SELECT name, available, stock FROM addons WHERE id = $1",
+                )
+                .bind(aid)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((name, avail, Some(s))) = cur {
+                    if !avail {
+                        return Err(AppError::Unprocessable(
+                            format!("Add-on '{name}' sedang habis"),
+                            "MENU_UNAVAILABLE",
+                        ));
+                    }
+                    return Err(AppError::Unprocessable(
+                        format!("Stok tidak cukup: {name} (sisa {})", s.max(0)),
+                        "INSUFFICIENT_STOCK",
+                    ));
+                }
+                return Err(AppError::Unprocessable(
+                    format!("Add-on '{}' sedang habis", addon_map[&aid].name),
+                    "MENU_UNAVAILABLE",
+                ));
+            }
+            any_stock_changed = true;
         }
     }
 
